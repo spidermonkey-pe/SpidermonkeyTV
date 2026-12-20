@@ -1,0 +1,1452 @@
+"use strict";
+
+const { describe, it, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const http = require("node:http");
+const vm = require("node:vm");
+const { execFileSync, spawnSync } = require("node:child_process");
+
+const ROOT = path.resolve(__dirname, "..");
+const APP_DIR = path.join(ROOT, "data", "resources", "app");
+const SERVICE_DIR = path.join(APP_DIR, "service");
+const UI_DIR = path.join(APP_DIR, "ui");
+const FFMPEG = path.join(APP_DIR, "node_modules", "ffmpeg-static", "ffmpeg.exe");
+
+function findJsFiles(dir) {
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === "node_modules" || e.name === "catalog-backup") continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...findJsFiles(p));
+    else if (e.name.endsWith(".js")) out.push(p);
+  }
+  return out;
+}
+
+function httpGetBuffer(url, timeoutMs = 25000) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("HTTP timeout for " + url)));
+  });
+}
+
+function httpGetPartial(url, maxBytes, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      const chunks = [];
+      let total = 0;
+      let done = false;
+      const finish = (err) => {
+        if (done) return;
+        done = true;
+        try { req.destroy(); } catch (_) {}
+        if (err) reject(err);
+        else resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+      };
+      res.on("data", (c) => {
+        chunks.push(c);
+        total += c.length;
+        if (total >= maxBytes) finish(null);
+      });
+      res.on("end", () => finish(null));
+      res.on("error", (err) => {
+        if (total >= maxBytes) finish(null);
+        else finish(err);
+      });
+    });
+    req.on("error", reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("HTTP partial timeout for " + url)));
+  });
+}
+
+function getMp4DurationSec(buf, tmpDir, name) {
+  const f = path.join(tmpDir, name);
+  fs.writeFileSync(f, buf);
+  const res = spawnSync(FFMPEG, ["-hide_banner", "-i", f], { encoding: "utf8", windowsHide: true });
+  const m = /Duration:\s*(\d{2}):(\d{2}):(\d{2}\.\d+)/.exec(res.stderr || "");
+  if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  // Fallback: inspect last PTS by decoding to null with showinfo or stats
+  const r2 = spawnSync(FFMPEG, ["-hide_banner", "-i", f, "-c", "copy", "-f", "null", "-"], { encoding: "utf8", windowsHide: true });
+  const times = [...String(r2.stderr || "").matchAll(/time=(\d{2}):(\d{2}):(\d{2}\.\d+)/g)];
+  if (!times.length) return NaN;
+  const last = times[times.length - 1];
+  return Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3]);
+}
+
+function waitForHttp(url, timeoutMs = 8000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const req = http.get(url, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on("error", () => {
+        if (Date.now() - start > timeoutMs) reject(new Error("Timed out waiting for " + url));
+        else setTimeout(attempt, 100);
+      });
+      req.setTimeout(500, () => req.destroy());
+    };
+    attempt();
+  });
+}
+
+function httpGetJson(url, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => {
+        try {
+          resolve({ status: res.statusCode, json: JSON.parse(body) });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on("error", reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("HTTP timeout")));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Static syntax & regression checks
+// ---------------------------------------------------------------------------
+describe("Static syntax & regression checks", () => {
+  it("all JS files pass node --check", () => {
+    const files = findJsFiles(APP_DIR);
+    assert.ok(files.length >= 20, "expected >= 20 JS files");
+    for (const f of files) {
+      execFileSync(process.execPath, ["--check", f], { stdio: "pipe" });
+    }
+  });
+
+  it("app.js has no firstFocusable ReferenceError, no stale Al+(Fe.currentTime||0), and exposes __xuper hooks", () => {
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.equal(appJs.includes("firstFocusable"), false, "firstFocusable should be removed");
+    assert.equal(appJs.includes("Al+(Fe.currentTime||0)"), false, "stale Al+(Fe.currentTime||0) should be replaced with Yl()");
+    for (const sym of ["seekRelay:", "syncRelayState:", "togglePlayPause:", "exitPlayer:", "stopPlayback:", "_clearUlTimer", "Al>0?40e3:25e3"]) {
+      assert.ok(appJs.includes(sym), `missing ${sym} in app.js`);
+    }
+  });
+
+  it("desktop-patches.css removes Home Salir button, enforces hidden toolbar buttons, mini-player hide, and fullscreen cursor none", () => {
+    const css = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
+    assert.equal(css.includes(".desktop-global-quit-button"), false, "floating Home quit button styles should be removed");
+    assert.match(css, /\.desktop-settings-quit-btn\s*\{/);
+    assert.match(css, /\.desktop-quit-overlay\.is-open\s*\{/);
+    assert.match(css, /\.desktop-player-tools:not\(\.is-visible\)\s+\.desktop-tool-button/);
+    assert.match(css, /#screen-player\.is-mini\s+\.desktop-player-tools\s*\{\s*display:\s*none\s*!important/);
+    assert.match(css, /dpb-controls-hidden[\s\S]*?cursor:\s*none\s*!important/);
+  });
+
+  it("desktop-compat.js platformBack does not dispatch Escape", () => {
+    const compat = fs.readFileSync(path.join(UI_DIR, "js", "desktop-compat.js"), "utf8");
+    assert.equal(compat.includes('new KeyboardEvent("keydown", { key: "Escape"'), false);
+    assert.ok(compat.includes("quitApp"));
+  });
+
+  it("service/proxy.js uses Buffer.from instead of deprecated new Buffer", () => {
+    const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
+    assert.equal(/\bnew\s+Buffer\s*\(/.test(proxySrc), false, "new Buffer should not exist in proxy.js");
+  });
+
+  it("main.js and preload.js wire fullscreen-changed IPC and clean relaunch shutdown", () => {
+    const mainSrc = fs.readFileSync(path.join(APP_DIR, "main.js"), "utf8");
+    const preloadSrc = fs.readFileSync(path.join(APP_DIR, "preload.js"), "utf8");
+    assert.ok(mainSrc.includes("enter-full-screen"));
+    assert.ok(mainSrc.includes("leave-full-screen"));
+    assert.ok(mainSrc.includes("xuper:window:fullscreen-changed"));
+    assert.match(mainSrc, /ipcMain\.handle\("xuper:app:relaunch"[\s\S]*?desktopService\.shutdown/);
+    assert.ok(preloadSrc.includes("onFullscreenChange"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Real FFmpeg-static + proxy.js + ffmpeg-relay.js + service/index.js tests
+// ---------------------------------------------------------------------------
+describe("Streaming backend integration (proxy + ffmpeg-relay + service/index)", () => {
+  let tmpDir;
+  let tsFile;
+  let mediaSrv;
+  let mediaUrl;
+  let proxy;
+  let relay;
+  let serviceMod;
+  const TEST_SERVICE_PORT = 18915;
+  const TEST_RELAY_PORT = 18795;
+
+  before(async () => {
+    assert.ok(fs.existsSync(FFMPEG), "ffmpeg-static binary missing at " + FFMPEG);
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "xupertv-qa-"));
+    tsFile = path.join(tmpDir, "sample.ts");
+
+    // Generate a real 10s H.264 + AAC MPEG-TS clip with 1s GOP for fast accurate seeks
+    execFileSync(FFMPEG, [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=duration=10:size=320x180:rate=25",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+      "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "96k",
+      "-f", "mpegts", tsFile
+    ], { stdio: "pipe", windowsHide: true });
+
+    const tsSize = fs.statSync(tsFile).size;
+    assert.ok(tsSize > 20000, "generated sample.ts too small");
+
+    // Serve sample.ts locally with HTTP Range support
+    mediaSrv = http.createServer((req, res) => {
+      if (req.url !== "/sample.ts") {
+        res.writeHead(404); res.end(); return;
+      }
+      const range = req.headers.range;
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+        const start = m && m[1] ? Number(m[1]) : 0;
+        const end = m && m[2] ? Math.min(tsSize - 1, Number(m[2])) : tsSize - 1;
+        res.writeHead(206, {
+          "Content-Type": "video/mp2t",
+          "Accept-Ranges": "bytes",
+          "Content-Range": `bytes ${start}-${end}/${tsSize}`,
+          "Content-Length": end - start + 1
+        });
+        fs.createReadStream(tsFile, { start, end }).pipe(res);
+      } else {
+        res.writeHead(200, {
+          "Content-Type": "video/mp2t",
+          "Accept-Ranges": "bytes",
+          "Content-Length": tsSize
+        });
+        fs.createReadStream(tsFile).pipe(res);
+      }
+    });
+    await new Promise((r) => mediaSrv.listen(0, "127.0.0.1", r));
+    mediaUrl = `http://127.0.0.1:${mediaSrv.address().port}/sample.ts`;
+
+    // Isolate environment before loading service modules
+    process.env.XUPER_USERDATA_DIR = tmpDir;
+    process.env.XUPER_SERVICE_PORT = String(TEST_SERVICE_PORT);
+    process.env.XUPER_RELAY_PORT = String(TEST_RELAY_PORT);
+    process.env.XUPER_FFMPEG_PATH = FFMPEG;
+
+    serviceMod = require(path.join(SERVICE_DIR, "index.js"));
+    proxy = require(path.join(SERVICE_DIR, "proxy.js"));
+    relay = require(path.join(SERVICE_DIR, "ffmpeg-relay.js"));
+
+    await new Promise((resolve, reject) => proxy.start((err) => err ? reject(err) : resolve()));
+    await waitForHttp(`http://127.0.0.1:${TEST_SERVICE_PORT}/ping?q=%7B%7D`);
+    await waitForHttp(`http://127.0.0.1:${TEST_RELAY_PORT}/abort`);
+  });
+
+  after(async () => {
+    try { serviceMod && serviceMod.shutdown && serviceMod.shutdown(); } catch (_) {}
+    try { relay && relay.stop && relay.stop(); } catch (_) {}
+    try { proxy && proxy.killActiveStreams && proxy.killActiveStreams(); } catch (_) {}
+    if (mediaSrv) {
+      try { mediaSrv.closeAllConnections && mediaSrv.closeAllConnections(); } catch (_) {}
+      await new Promise((r) => mediaSrv.close(r));
+    }
+    // Give killed ffmpeg child processes a moment to exit before temp cleanup
+    await new Promise((r) => setTimeout(r, 250));
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  });
+
+  it("proxy.hasToken and relay.hasSession work and evict FIFO cleanly", () => {
+    const tok = proxy.add(mediaUrl, {}, 10, "127.0.0.1", []);
+    assert.equal(proxy.hasToken(tok), true);
+    assert.equal(proxy.hasToken("deadbeefdeadbeefdeadbeef"), false);
+
+    const ids = [];
+    for (let i = 0; i < 28; i++) {
+      const u = relay.register({ url: mediaUrl, headers: {} }, { container: "mp4" });
+      const m = /\/s\/([0-9a-f]+)\.mp4$/.exec(u);
+      assert.ok(m);
+      ids.push(m[1]);
+    }
+    assert.equal(relay.hasSession(ids[0]), false, "oldest session should be evicted");
+    assert.equal(relay.hasSession(ids[ids.length - 1]), true, "newest session should remain");
+  });
+
+  it("ffmpeg-relay streams valid fMP4 and seek start=5 produces substantially shorter output than start=0", async () => {
+    const tok = proxy.add(mediaUrl, {}, 10, "127.0.0.1", []);
+    const proxyUrl = `${proxy.baseUrl()}/media/${tok}/stream.ts`;
+    const baseRelayUrl = relay.register({ url: mediaUrl, headers: {} }, { proxyUrl, container: "mp4" });
+
+    const r0 = await httpGetBuffer(baseRelayUrl);
+    assert.equal(r0.status, 200);
+    assert.ok(r0.body.length > 5000);
+    assert.ok(r0.body.slice(0, 64).includes(Buffer.from("ftyp")), "expected ftyp box in start=0 output");
+    assert.ok(r0.body.includes(Buffer.from("moov")), "expected moov box in start=0 output");
+    const d0 = getMp4DurationSec(r0.body, tmpDir, "out0.mp4");
+
+    const r5 = await httpGetBuffer(`${baseRelayUrl}?start=5`);
+    assert.equal(r5.status, 200);
+    assert.ok(r5.body.slice(0, 64).includes(Buffer.from("ftyp")), "expected ftyp box in start=5 output");
+    const d5 = getMp4DurationSec(r5.body, tmpDir, "out5.mp4");
+
+    const r5aac = await httpGetBuffer(`${baseRelayUrl}?start=5&aac=1`);
+    assert.equal(r5aac.status, 200);
+    assert.ok(r5aac.body.slice(0, 64).includes(Buffer.from("ftyp")), "expected ftyp box in start=5&aac=1 output");
+    const d5aac = getMp4DurationSec(r5aac.body, tmpDir, "out5aac.mp4");
+
+    const r5h264 = await httpGetBuffer(`${baseRelayUrl}?start=5&h264=1`);
+    assert.equal(r5h264.status, 200);
+    assert.ok(r5h264.body.slice(0, 64).includes(Buffer.from("ftyp")), "expected ftyp box in start=5&h264=1 output");
+    const d5h264 = getMp4DurationSec(r5h264.body, tmpDir, "out5h264.mp4");
+
+    assert.ok(d0 >= 8.0, `expected start=0 duration >= 8s, got ${d0}`);
+    assert.ok(d5 <= 6.8 && d5 >= 2.0, `expected start=5 duration ~5s, got ${d5}`);
+    assert.ok(d5aac <= 6.8 && d5aac >= 2.0, `expected start=5&aac=1 duration ~5s, got ${d5aac}`);
+    assert.ok(d5h264 <= 6.8 && d5h264 >= 2.0, `expected start=5&h264=1 duration ~5s, got ${d5h264}`);
+    assert.ok(d5 < d0 - 2.5, `seek should be meaningfully shorter than full stream (${d5} vs ${d0})`);
+
+    // Repeat start=5 seeks 6 times back-to-back to verify proxy socket-destroy race is gone
+    for (let i = 0; i < 6; i++) {
+      const rr = await httpGetBuffer(`${baseRelayUrl}?start=5&_r=${i}`, 5000);
+      assert.equal(rr.status, 200);
+      assert.ok(rr.body.slice(0, 64).includes(Buffer.from("ftyp")), `repeat seek #${i} missing ftyp`);
+    }
+
+    // Ensure no stuck ffmpeg process remains after HTTP responses finish
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(relay.state().running, false, "relay should not report a running process after finish");
+  });
+
+  it("service/index /ping works and /liveTs delivers >10KB MPEG-TS without premature kill on req close", async () => {
+    const ping = await httpGetBuffer(`http://127.0.0.1:${TEST_SERVICE_PORT}/ping?q=%7B%7D`);
+    assert.equal(ping.status, 200);
+    assert.equal(JSON.parse(ping.body.toString("utf8")).returnValue, true);
+
+    const live = await httpGetPartial(
+      `http://127.0.0.1:${TEST_SERVICE_PORT}/liveTs?src=${encodeURIComponent(mediaUrl)}`,
+      16384
+    );
+    assert.equal(live.status, 200);
+    assert.ok(live.body.length >= 16384, `expected >= 16KB from /liveTs, got ${live.body.length}`);
+    assert.equal(live.body[0], 0x47, "MPEG-TS stream should start with sync byte 0x47");
+  });
+
+  it("service/index resolve cache key differentiates playbackMode, quality, and audioTrack", () => {
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    const m = /_ck="rv:[^;]+;/.exec(idxSrc);
+    assert.ok(m, "resolve cache key expression not found");
+    const expr = m[0];
+    assert.ok(expr.includes("n.playbackMode"), "cache key must include playbackMode");
+    assert.ok(expr.includes("n.forceRelay"), "cache key must include forceRelay");
+    assert.ok(expr.includes("n.quality"), "cache key must include quality");
+    assert.ok(expr.includes("n.audioTrack"), "cache key must include audioTrack");
+    assert.ok(expr.includes("n.trackIndex"), "cache key must include trackIndex");
+    assert.ok(expr.includes("n.container"), "cache key must include container");
+    assert.ok(idxSrc.includes("proxy.hasToken"), "cache hit must validate proxy token");
+    assert.ok(idxSrc.includes("relay.hasSession"), "cache hit must validate relay session");
+  });
+
+  it("service/index exposes /sportsEvents and /sportsChannels HTTP endpoints", async () => {
+    const chRes = await httpGetJson("http://127.0.0.1:18915/sportsChannels?q=" + encodeURIComponent(JSON.stringify({ limit: 15 })));
+    assert.equal(chRes.status, 200);
+    assert.equal(chRes.json.returnValue, true);
+    assert.ok(Array.isArray(chRes.json.channels) && chRes.json.channels.length > 0);
+    assert.ok(chRes.json.total > 50);
+
+    const evRes = await httpGetJson("http://127.0.0.1:18915/sportsEvents?q=" + encodeURIComponent(JSON.stringify({ sport: "nba" })));
+    assert.equal(evRes.status, 200);
+    assert.equal(evRes.json.returnValue, true);
+    assert.ok(Array.isArray(evRes.json.events));
+    assert.ok(evRes.json.counts && typeof evRes.json.counts.all === "number");
+  });
+
+  it("sports channels return real Magis HD + direct streams (no dead hosts) and play HTTP 200 #EXTM3U via /resolveLive", async () => {
+    const sports = require(path.join(SERVICE_DIR, "sports.js"));
+    const chRes = await httpGetJson("http://127.0.0.1:18915/sportsChannels?q=" + encodeURIComponent(JSON.stringify({ limit: 200, forceRefresh: true })));
+    assert.equal(chRes.status, 200);
+    assert.equal(chRes.json.returnValue, true);
+    const list = chRes.json.channels || [];
+    assert.ok(list.length >= 100, "should aggregate >= 100 sports channels");
+    for (const ch of list) {
+      if (ch.streamUrl) {
+        assert.equal(sports.DEAD_HOST_RE.test(ch.streamUrl), false, "blacklisted dead host leaked: " + ch.streamUrl);
+      }
+    }
+
+    const magisCh = list.find((c) => c.source === "magis" && c.channelCode);
+    assert.ok(magisCh, "should include real authenticated Magis HD sports channels");
+
+    // Helper to fetch raw text from proxyPath
+    const fetchText = (u) => new Promise((resolve, reject) => {
+      const req = http.get(u, { timeout: 8000 }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => { if (body.length < 4096) body += d; });
+        res.on("end", () => resolve({ status: res.statusCode, body }));
+      });
+      req.on("error", reject);
+      req.on("timeout", () => req.destroy(new Error("timeout")));
+    });
+
+    const rlMagis = await httpGetJson("http://127.0.0.1:18915/resolveLive?q=" + encodeURIComponent(JSON.stringify({ channelCode: magisCh.channelCode, name: magisCh.name })));
+    assert.equal(rlMagis.status, 200);
+    assert.equal(rlMagis.json.returnValue, true, "Magis resolveLive should succeed for " + magisCh.name);
+    assert.ok(rlMagis.json.proxyPath, "proxyPath must be returned");
+    const m3uMagis = await fetchText(rlMagis.json.proxyPath);
+    assert.equal(m3uMagis.status, 200, "Magis proxy stream must return HTTP 200");
+    assert.ok(m3uMagis.body.includes("#EXTM3U"), "Magis proxy stream must return valid #EXTM3U");
+
+    // Direct streamUrl with default browser User-Agent header through proxy.js
+    const rlDirect = await httpGetJson("http://127.0.0.1:18915/resolveLive?q=" + encodeURIComponent(JSON.stringify({
+      streamUrl: "https://s2.bufaloweb.com/bufalo9/index.m3u8",
+      name: "Dsports 1"
+    })));
+    assert.equal(rlDirect.status, 200);
+    assert.equal(rlDirect.json.returnValue, true);
+    const m3uDirect = await fetchText(rlDirect.json.proxyPath);
+    assert.equal(m3uDirect.status, 200, "Direct Dsports proxy stream must return HTTP 200");
+    assert.ok(m3uDirect.body.includes("#EXTM3U"), "Direct Dsports proxy stream must return valid #EXTM3U");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Simulated DOM / VM tests for intercept, media leaks, and desktop-controls
+// ---------------------------------------------------------------------------
+function makeClassList(onChange) {
+  const set = new Set();
+  const notify = () => { if (onChange) onChange(); };
+  return {
+    add(...names) {
+      let changed = false;
+      names.forEach((n) => { if (n && !set.has(n)) { set.add(n); changed = true; } });
+      if (changed) notify();
+    },
+    remove(...names) {
+      let changed = false;
+      names.forEach((n) => { if (set.delete(n)) changed = true; });
+      if (changed) notify();
+    },
+    contains(n) { return set.has(n); },
+    toggle(n, force) {
+      const had = set.has(n);
+      const want = force === undefined ? !had : !!force;
+      if (want) set.add(n); else set.delete(n);
+      if (want !== had) notify();
+      return want;
+    },
+    toString() { return [...set].join(" "); }
+  };
+}
+
+function makeFakeElement(tag, id, ownerDoc) {
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    style: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    disabled: false,
+    title: "",
+    type: "",
+    get firstChild() { return el.children[0] || null; },
+    classList: makeClassList(() => {
+      if (ownerDoc && ownerDoc._notifyObservers) ownerDoc._notifyObservers(el);
+    }),
+    setAttribute(k, v) { attrs.set(String(k).toLowerCase(), String(v)); },
+    getAttribute(k) { return attrs.has(String(k).toLowerCase()) ? attrs.get(String(k).toLowerCase()) : null; },
+    removeAttribute(k) { attrs.delete(String(k).toLowerCase()); },
+    appendChild(child) {
+      child.parentNode = el;
+      el.children.push(child);
+      if (child.id && ownerDoc) ownerDoc._register(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      child.parentNode = el;
+      const idx = el.children.indexOf(ref);
+      if (idx >= 0) el.children.splice(idx, 0, child);
+      else el.children.push(child);
+      if (child.id && ownerDoc) ownerDoc._register(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = el.children.indexOf(child);
+      if (idx >= 0) el.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    addEventListener(type, fn, opts) {
+      const key = String(type);
+      if (!listeners.has(key)) listeners.set(key, []);
+      listeners.get(key).push({ fn, capture: opts === true || !!(opts && opts.capture) });
+    },
+    removeEventListener(type, fn) {
+      const key = String(type);
+      const arr = listeners.get(key);
+      if (!arr) return;
+      listeners.set(key, arr.filter((x) => x.fn !== fn));
+    },
+    listenerCount(type) {
+      return (listeners.get(String(type)) || []).length;
+    },
+    dispatchEvent(ev) {
+      ev.target = ev.target || el;
+      let stopped = false;
+      ev.preventDefault = ev.preventDefault || (() => {});
+      ev.stopPropagation = () => { stopped = true; };
+      ev.stopImmediatePropagation = () => { stopped = true; };
+      const list = [...(listeners.get(String(ev.type)) || [])];
+      for (const h of list) {
+        h.fn.call(el, ev);
+        if (stopped) break;
+      }
+      return !stopped;
+    },
+    click() { el.dispatchEvent({ type: "click" }); },
+    focus() {},
+    blur() {},
+    contains(other) {
+      if (other === el) return true;
+      return el.children.some((c) => c.contains && c.contains(other));
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1000, height: 10 }; },
+    querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const res = [];
+      const walk = (node) => {
+        for (const c of node.children || []) {
+          if (matchesSimpleSelector(c, sel)) res.push(c);
+          walk(c);
+        }
+      };
+      walk(el);
+      return res;
+    }
+  };
+  return el;
+}
+
+function matchesSimpleSelector(el, sel) {
+  if (!sel) return false;
+  if (sel.startsWith("#")) return el.id === sel.slice(1);
+  if (sel.startsWith(".")) return el.classList.contains(sel.slice(1)) || String(el.className || "").split(/\s+/).includes(sel.slice(1));
+  return el.tagName === sel.toUpperCase();
+}
+
+function createFakeBrowserEnv() {
+  const byId = new Map();
+  const observers = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let nextTimerId = 1;
+  const timers = new Map();
+  let fakeNow = 1_000_000;
+
+  const doc = {
+    readyState: "complete",
+    fullscreenElement: null,
+    activeElement: null,
+    _register(el) { if (el.id) byId.set(el.id, el); },
+    _notifyObservers(target) {
+      for (const obs of observers) {
+        if (obs.target === target) obs.cb([{ target, type: "attributes" }]);
+      }
+    },
+    body: null,
+    documentElement: null,
+    createElement(tag) { return makeFakeElement(tag, "", doc); },
+    getElementById(id) { return byId.get(id) || null; },
+    querySelector(sel) {
+      if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+      return doc.body.querySelector(sel);
+    },
+    querySelectorAll(sel) { return doc.body.querySelectorAll(sel); },
+    addEventListener(type, fn, opts) {
+      const k = String(type);
+      if (!docListeners.has(k)) docListeners.set(k, []);
+      docListeners.get(k).push({ fn, capture: opts === true || !!(opts && opts.capture) });
+    },
+    removeEventListener(type, fn) {
+      const arr = docListeners.get(String(type));
+      if (arr) docListeners.set(String(type), arr.filter((x) => x.fn !== fn));
+    },
+    dispatchEvent(ev) {
+      ev.target = ev.target || doc.body;
+      ev.preventDefault = ev.preventDefault || (() => {});
+      ev.stopPropagation = ev.stopPropagation || (() => {});
+      ev.stopImmediatePropagation = ev.stopImmediatePropagation || (() => {});
+      for (const h of [...(docListeners.get(String(ev.type)) || [])]) h.fn.call(doc, ev);
+    }
+  };
+  doc.documentElement = makeFakeElement("html", "", doc);
+  doc.body = makeFakeElement("body", "", doc);
+  doc.documentElement.appendChild(doc.body);
+
+  class FakeElement {}
+  class FakeHTMLMediaElement extends FakeElement {}
+  class FakeHTMLSourceElement extends FakeElement {}
+  class FakeHTMLVideoElement extends FakeHTMLMediaElement {}
+
+  const nativeSrcCalls = [];
+  let nativeLoadCalls = 0;
+  let backingSrc = "";
+  Object.defineProperty(FakeHTMLMediaElement.prototype, "src", {
+    configurable: true,
+    enumerable: true,
+    get() { return backingSrc; },
+    set(v) { backingSrc = String(v); nativeSrcCalls.push(backingSrc); }
+  });
+  FakeHTMLMediaElement.prototype.load = function () { nativeLoadCalls++; };
+  FakeHTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
+  FakeHTMLMediaElement.prototype.pause = function () {};
+  FakeElement.prototype.setAttribute = function (k, v) { this._attrs = this._attrs || new Map(); this._attrs.set(String(k).toLowerCase(), String(v)); };
+  FakeElement.prototype.getAttribute = function (k) { return (this._attrs && this._attrs.has(String(k).toLowerCase())) ? this._attrs.get(String(k).toLowerCase()) : null; };
+  FakeElement.prototype.removeAttribute = function (k) { this._attrs && this._attrs.delete(String(k).toLowerCase()); };
+
+  const mkEl = (tag, id, cls) => {
+    const el = makeFakeElement(tag, id, doc);
+    if (cls) { el.className = cls; cls.split(/\s+/).forEach((c) => el.classList.add(c)); }
+    doc._register(el);
+    return el;
+  };
+
+  // Build minimal player DOM required by desktop-controls.js
+  const appRoot = mkEl("div", "app", "");
+  const home = mkEl("section", "screen-home", "screen is-active");
+  const settings = mkEl("section", "screen-settings", "screen");
+  const screenPlayer = mkEl("section", "screen-player", "screen");
+  const stage = mkEl("div", "player-stage", "player-stage");
+  const video = mkEl("video", "player-video", "player-video");
+  video.paused = false;
+  video.muted = false;
+  video.volume = 1;
+  video.playbackRate = 1;
+  video.readyState = 4;
+  video.videoWidth = 1920;
+  video.videoHeight = 1080;
+  video.duration = Infinity;
+  video.currentTime = 0;
+  video.buffered = { length: 0, start: () => 0, end: () => 0 };
+  video.textTracks = [];
+  video.pause = () => { video.paused = true; video.dispatchEvent({ type: "pause" }); };
+  video.play = () => { video.paused = false; video.dispatchEvent({ type: "play" }); return Promise.resolve(); };
+  video.load = () => { nativeLoadCalls++; };
+
+  const statusEl = mkEl("div", "player-status", "player-status");
+  const subEl = mkEl("div", "player-subtitles", "player-subtitles");
+  const topTools = mkEl("div", "top-tools", "desktop-player-tools");
+  const toolsDropdown = mkEl("div", "desktop-tools-dropdown", "desktop-tools-dropdown");
+  const toolsMenuBtn = mkEl("button", "desktop-tools-menu-btn", "desktop-tool-button desktop-tool-secondary");
+  const toolsMenu = mkEl("div", "desktop-tools-menu", "desktop-tools-menu");
+  const fixBtn = mkEl("button", "desktop-fix-video", "desktop-tool-button");
+  const aspectBtn = mkEl("button", "desktop-aspect", "desktop-tool-button");
+  const castBtn = mkEl("button", "desktop-cast-open", "desktop-tool-button");
+  const fsBtn = mkEl("button", "desktop-fullscreen", "desktop-tool-button");
+  toolsMenu.appendChild(aspectBtn); toolsMenu.appendChild(fixBtn); toolsMenu.appendChild(castBtn);
+  toolsDropdown.appendChild(toolsMenuBtn); toolsDropdown.appendChild(toolsMenu);
+  topTools.appendChild(toolsDropdown); topTools.appendChild(fsBtn);
+
+  const liveBar = mkEl("div", "player-infobar", "player-infobar");
+  const vodBar = mkEl("div", "player-vod-infobar", "player-vod-infobar");
+  const seekbar = mkEl("div", "vod-seekbar", "vod-seekbar");
+  const seekBuf = mkEl("div", "vod-seek-buffered", "vod-seek-buffered");
+  const seekProg = mkEl("div", "vod-seek-progress", "vod-seek-progress");
+  const seekThumb = mkEl("div", "vod-seek-thumb", "vod-seek-thumb");
+  seekbar.appendChild(seekBuf); seekbar.appendChild(seekProg); seekbar.appendChild(seekThumb);
+  const curTime = mkEl("span", "vod-time-current", "vod-time-current"); curTime.textContent = "00:00:00";
+  const totTime = mkEl("span", "vod-time-total", "vod-time-total"); totTime.textContent = "01:00:00";
+  const bottomRow = mkEl("div", "vod-bottom-row", "vod-bottom-row");
+  const titleEl = mkEl("div", "vod-infobar-title", "vod-infobar-title"); titleEl.textContent = "Test Movie";
+  bottomRow.appendChild(titleEl);
+  vodBar.appendChild(curTime); vodBar.appendChild(seekbar); vodBar.appendChild(totTime); vodBar.appendChild(bottomRow);
+
+  screenPlayer.appendChild(stage);
+  screenPlayer.appendChild(video);
+  screenPlayer.appendChild(statusEl);
+  screenPlayer.appendChild(subEl);
+  screenPlayer.appendChild(topTools);
+  screenPlayer.appendChild(liveBar);
+  screenPlayer.appendChild(vodBar);
+  appRoot.appendChild(home);
+  appRoot.appendChild(settings);
+  appRoot.appendChild(screenPlayer);
+  doc.body.appendChild(appRoot);
+
+  // Override innerHTML parsing on controls container so #dpb-exit etc. exist as elements
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    let rawHtml = "";
+    Object.defineProperty(el, "innerHTML", {
+      configurable: true,
+      get() { return rawHtml; },
+      set(val) {
+        rawHtml = String(val || "");
+        if (el.id === "desktop-catalog-overlay") {
+          for (const cid of [
+            "dcat-count", "dcat-tabs", "dcat-body", "dcat-grid", "dcat-page-info",
+            "dcat-sort", "dcat-search", "dcat-prev", "dcat-next", "dcat-more",
+            "dcat-close", "dcat-ep-drawer", "dcat-ep-back", "dcat-ep-title",
+            "dcat-ep-seasons", "dcat-ep-list"
+          ]) {
+            el.appendChild(mkEl("div", cid, ""));
+          }
+        }
+        if (el.id === "dpb-native-controls") {
+          for (const [cid, ccls] of [
+            ["dpb-back", "dpb-btn"],
+            ["dpb-play", "dpb-btn dpb-play"],
+            ["dpb-fwd", "dpb-btn"],
+            ["dpb-subs", "dpb-btn dpb-subs"],
+            ["dpb-speed", "dpb-btn dpb-speed"],
+            ["dpb-speed-menu", "dpb-speed-menu"],
+            ["dpb-quality", "dpb-btn dpb-quality"],
+            ["dpb-mute", "dpb-btn dpb-mute"],
+            ["dpb-vol", "dpb-vol"]
+          ]) {
+            const c = mkEl("button", cid, ccls);
+            el.appendChild(c);
+          }
+        }
+      }
+    });
+    return el;
+  };
+
+  let fsState = false;
+  let fsCallback = null;
+  const quitCalls = [];
+  const win = {
+    document: doc,
+    location: { search: "" },
+    navigator: { userAgent: "Mozilla/5.0" },
+    console,
+    URL,
+    WeakMap,
+    Set,
+    Map,
+    Date: class FakeDate extends Date { static now() { return fakeNow; } },
+    KeyboardEvent: class FakeKeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    CustomEvent: class FakeCustomEvent { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
+    Element: FakeElement,
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLSourceElement: FakeHTMLSourceElement,
+    HTMLVideoElement: FakeHTMLVideoElement,
+    MutationObserver: class FakeMutationObserver {
+      constructor(cb) { this.cb = cb; }
+      observe(target) { observers.push({ target, cb: this.cb }); }
+      disconnect() {}
+    },
+    localStorage: {
+      _m: new Map(),
+      getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },
+      setItem(k, v) { this._m.set(k, String(v)); }
+    },
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: fakeNow + (ms || 0), interval: false });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: fakeNow + (ms || 0), interval: true, ms: ms || 0 });
+      return id;
+    },
+    clearInterval(id) { timers.delete(id); },
+    fetch: () => Promise.resolve({ json: () => Promise.resolve({ returnValue: true, sources: [] }) }),
+    addEventListener(type, fn, opts) {
+      const k = String(type);
+      if (!winListeners.has(k)) winListeners.set(k, []);
+      winListeners.get(k).push({ fn, capture: opts === true || !!(opts && opts.capture) });
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(String(type));
+      if (arr) winListeners.set(String(type), arr.filter((x) => x.fn !== fn));
+    },
+    dispatchEvent(ev) {
+      ev.target = ev.target || win;
+      let stopped = false;
+      ev.preventDefault = ev.preventDefault || (() => {});
+      ev.stopPropagation = () => { stopped = true; };
+      ev.stopImmediatePropagation = () => { stopped = true; };
+      for (const h of [...(winListeners.get(String(ev.type)) || [])]) {
+        h.fn.call(win, ev);
+        if (stopped) break;
+      }
+    },
+    xuperDesktopInfo: {
+      platform: "windows",
+      toggleFullscreen: async () => { fsState = !fsState; return fsState; },
+      getFullscreenState: async () => fsState,
+      onFullscreenChange: (cb) => { fsCallback = cb; return () => { fsCallback = null; }; },
+      quitApp: async () => { quitCalls.push(Date.now()); },
+      getVideoProfile: async () => ({ active: "nvidia", saved: "nvidia" }),
+      setVideoProfile: async (p) => ({ ok: true, active: "nvidia", saved: p.profile, needsRestart: p.profile !== "nvidia" })
+    },
+    close() { quitCalls.push(Date.now()); }
+  };
+  win.window = win;
+
+  const advanceTime = (ms) => {
+    const end = fakeNow + ms;
+    let safety = 0;
+    while (safety++ < 100) {
+      let earliest = null;
+      for (const [id, t] of timers.entries()) {
+        if (t.at <= end && !t.interval && (!earliest || t.at < earliest.t.at)) {
+          earliest = { id, t };
+        }
+      }
+      if (!earliest) break;
+      fakeNow = earliest.t.at;
+      timers.delete(earliest.id);
+      earliest.t.fn();
+    }
+    fakeNow = end;
+  };
+
+  return {
+    win, doc, screenPlayer, video, vodBar, liveBar, topTools, seekbar, statusEl, fsBtn,
+    FakeHTMLMediaElement, nativeSrcCalls,
+    getNativeLoadCalls: () => nativeLoadCalls,
+    triggerElectronFullscreen: (on) => { fsState = !!on; fsCallback && fsCallback(!!on); },
+    advanceTime,
+    timers
+  };
+}
+
+describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
+  it("desktop-video-intercept blocks duplicate load() immediately after setting relay src", () => {
+    const env = createFakeBrowserEnv();
+    const code = fs.readFileSync(path.join(UI_DIR, "js", "desktop-video-intercept.js"), "utf8");
+    vm.runInNewContext(code, env.win);
+
+    const fakeVideo = new env.FakeHTMLMediaElement();
+    fakeVideo.src = "http://127.0.0.1:8795/s/abcdef1234567890.mp4?start=300";
+    fakeVideo.load(); // duplicate immediate load() should be skipped!
+    assert.equal(env.nativeSrcCalls.length, 1, "native src setter should be called once");
+    assert.equal(env.getNativeLoadCalls(), 0, "duplicate immediate load() on relay URL must be suppressed");
+    assert.equal(env.win.__xuperDesktopPlayback.title, "Test Movie", "should use active DOM title instead of hardcoded string");
+  });
+
+  it("desktop-media removes error listener on stop() to prevent leaks on MPEG-TS switches", () => {
+    const env = createFakeBrowserEnv();
+    env.win.mpegts = {
+      Events: { ERROR: "error" },
+      isSupported: () => true,
+      createPlayer: () => ({
+        on() {}, attachMediaElement() {}, load() {},
+        play() { return Promise.resolve(); },
+        pause() {}, unload() {}, detachMediaElement() {}, destroy() {}
+      })
+    };
+    const code = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
+    vm.runInNewContext(code, env.win);
+
+    const beforeCount = env.video.listenerCount("error");
+    for (let i = 0; i < 6; i++) {
+      env.win.XuperDesktopMedia.load(env.video, `http://example.com/ch${i}.ts`, { isLive: true });
+      assert.equal(env.video.listenerCount("error"), beforeCount + 1, "should have exactly one error listener while loaded");
+      env.win.XuperDesktopMedia.stop(env.video);
+      assert.equal(env.video.listenerCount("error"), beforeCount, "error listener must be removed on stop()");
+    }
+  });
+
+  it("desktop-controls hides Salir in fullscreen & active player, auto-hides toolbar, resets hoveringBar, seeks without pause loop, and delegates exit/keys", async () => {
+    const env = createFakeBrowserEnv();
+    const xuperCalls = { seekRelay: [], togglePlayPause: 0, exitPlayer: 0, syncRelayState: [] };
+    env.win.__xuper = {
+      seekRelay: (sec) => { xuperCalls.seekRelay.push(sec); return true; },
+      syncRelayState: (u) => { xuperCalls.syncRelayState.push(u); },
+      togglePlayPause: () => { xuperCalls.togglePlayPause++; env.video.paused = !env.video.paused; },
+      exitPlayer: () => { xuperCalls.exitPlayer++; env.screenPlayer.classList.remove("is-active"); return true; },
+      stopPlayback: () => {}
+    };
+
+    const code = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    vm.runInNewContext(code, env.win);
+
+    const quitBtn = env.doc.getElementById("desktop-global-quit");
+    assert.equal(quitBtn, null, "floating Home quit button must NOT be mounted");
+    const quitModal = env.doc.getElementById("desktop-quit-modal");
+    assert.ok(quitModal, "custom themed quit modal should be mounted");
+    assert.equal(quitModal.classList.contains("is-open"), false, "quit modal starts closed");
+
+    // Enter fullscreen via Electron event (e.g. F11)
+    env.triggerElectronFullscreen(true);
+    assert.equal(env.doc.body.classList.contains("xuper-window-fullscreen"), true);
+    assert.equal(env.fsBtn.textContent, "✕ Salir pantalla completa");
+
+    // Exit fullscreen
+    env.triggerElectronFullscreen(false);
+    assert.equal(env.doc.body.classList.contains("xuper-window-fullscreen"), false);
+
+    // Activate player with Modo Fluido relay URL
+    env.video.__xtRawSrc = "http://127.0.0.1:8795/s/abcdef1234567890.mp4?start=308";
+    env.video.src = env.video.__xtRawSrc;
+    env.vodBar.classList.add("is-active");
+    env.screenPlayer.classList.add("is-active");
+
+    // Auto-hide removes BOTH dpb-mouse-visible and is-visible, hides topTools, adds dpb-controls-hidden
+    env.screenPlayer.dispatchEvent({ type: "mousemove" });
+    assert.equal(env.vodBar.classList.contains("dpb-mouse-visible"), true);
+    assert.equal(env.topTools.classList.contains("is-visible"), true);
+    env.advanceTime(3700);
+    assert.equal(env.vodBar.classList.contains("dpb-mouse-visible"), false);
+    assert.equal(env.vodBar.classList.contains("is-visible"), false);
+    assert.equal(env.topTools.classList.contains("is-visible"), false);
+    assert.equal(env.screenPlayer.classList.contains("dpb-controls-hidden"), true);
+
+    // Regression: hoveringBar must reset when leaving screen-player without mouseleave
+    env.vodBar.dispatchEvent({ type: "mouseenter" });
+    env.screenPlayer.classList.remove("is-active");
+    env.screenPlayer.classList.add("is-active");
+    env.screenPlayer.dispatchEvent({ type: "mousemove" });
+    env.advanceTime(3700);
+    assert.equal(env.vodBar.classList.contains("is-visible"), false, "controls must still auto-hide after re-entering player");
+
+    // Mini-player state toggle does not leave stale classes
+    env.screenPlayer.classList.add("is-mini");
+    env.screenPlayer.classList.remove("is-mini");
+
+    // Pause -> seek to 1500s -> play: must delegate to __xuper.seekRelay(1500) and NOT bounce back to 308s!
+    env.video.paused = true;
+    env.seekbar.dispatchEvent({ type: "mousedown", clientX: 1500 / 3600 * 1000 });
+    env.win.dispatchEvent({ type: "mouseup", clientX: 1500 / 3600 * 1000 });
+    env.advanceTime(400);
+    assert.deepEqual(xuperCalls.seekRelay, [1500], "should seek directly to 1500s via __xuper.seekRelay");
+
+    // Space key toggles play/pause via bridge without 450ms snap-back seek
+    env.win.dispatchEvent({ type: "keydown", key: " " });
+    assert.equal(xuperCalls.togglePlayPause, 1);
+    env.advanceTime(600);
+    assert.deepEqual(xuperCalls.seekRelay, [1500], "no rogue 450ms resume seek should fire");
+
+    // J / L keys work in Modo Fluido (video.duration === Infinity)
+    env.video.__xtRawSrc = "http://127.0.0.1:8795/s/abcdef1234567890.mp4?start=1500";
+    env.video.currentTime = 0;
+    env.win.dispatchEvent({ type: "keydown", key: "l" });
+    env.advanceTime(400);
+    assert.equal(xuperCalls.seekRelay[xuperCalls.seekRelay.length - 1], 1510, "L key should seek +10s in relay mode");
+
+    // [ / ] speed keys preserve dropdown chevron and update playbackRate in relay mode
+    env.win.dispatchEvent({ type: "keydown", key: "]" });
+    assert.equal(env.video.playbackRate, 1.25);
+    assert.ok(env.doc.getElementById("dpb-speed").textContent.includes("▾"));
+
+    // seeked event clears status overlay
+    env.statusEl.textContent = "Buscando 00:25:00…";
+    env.statusEl.classList.add("is-active");
+    env.video.seeking = false;
+    env.video.dispatchEvent({ type: "seeked" });
+    assert.equal(env.statusEl.classList.contains("is-active"), false);
+    assert.equal(env.statusEl.textContent, "");
+
+    // Exit button is now unified top-left (#dpb-exit directly in #screen-player)
+    const topBackBtn = env.doc.getElementById("dpb-exit");
+    assert.ok(topBackBtn, "unified top-left #dpb-exit should exist");
+    assert.equal(env.doc.getElementById("dpb-live-exit"), null, "duplicate #dpb-live-exit should be removed");
+    assert.equal(topBackBtn.parentNode, env.screenPlayer, "#dpb-exit should live directly inside #screen-player");
+
+    // Options dropdown menu opens, stays open, and closes on player exit
+    const menuBtn = env.doc.getElementById("desktop-tools-menu-btn");
+    const menuEl = env.doc.getElementById("desktop-tools-menu");
+    menuBtn.click();
+    assert.equal(menuEl.classList.contains("is-open"), true, "options menu should open");
+    env.advanceTime(3700);
+    assert.equal(env.topTools.classList.contains("is-visible"), true, "toolbar must stay visible while options menu is open");
+
+    // Subscreen back button (#desktop-screen-back) visibility
+    const screenBack = env.doc.getElementById("desktop-screen-back");
+    assert.ok(screenBack, "#desktop-screen-back should be mounted");
+    assert.equal(screenBack.classList.contains("is-hidden"), true, "hidden inside active player");
+
+    // Exit button calls window.__xuper.exitPlayer() and closes options menu
+    topBackBtn.click();
+    assert.equal(xuperCalls.exitPlayer, 1, "#dpb-exit must delegate to __xuper.exitPlayer");
+    assert.equal(menuEl.classList.contains("is-open"), false, "options menu should close on player exit");
+
+    // Verify holdAudioWhileLoading NEVER auto-mutes on loadstart / seeking / waiting / seekbar drag
+    assert.equal(env.video.muted, false, "video must start unmuted by default");
+    env.video.dispatchEvent({ type: "loadstart" });
+    env.video.dispatchEvent({ type: "seeking" });
+    env.video.dispatchEvent({ type: "waiting" });
+    assert.equal(env.video.muted, false, "loadstart/seeking/waiting must NEVER auto-mute video");
+
+    // Instant in-buffer seek in relay mode avoids calling __xuper.seekRelay
+    env.screenPlayer.classList.add("is-active");
+    const beforeRelayCalls = xuperCalls.seekRelay.length;
+    env.video.__xtRawSrc = "http://127.0.0.1:8795/s/abcdef1234567890.mp4?start=1500";
+    env.video.currentTime = 0;
+    env.video.buffered = { length: 1, start: () => 0, end: () => 120 };
+    env.win.dispatchEvent({ type: "keydown", key: "l" });
+    assert.equal(xuperCalls.seekRelay.length, beforeRelayCalls, "in-buffer seek must NOT respawn FFmpeg");
+    assert.equal(env.video.currentTime, 10, "in-buffer +10s seek jumps video.currentTime directly");
+    assert.equal(env.video.muted, false, "in-buffer seek must keep video unmuted");
+    env.video.buffered = { length: 0, start: () => 0, end: () => 0 };
+    env.screenPlayer.classList.remove("is-active");
+
+    // Opening catalog overlay stops background live preview audio
+    let stopPreviewCalls = 0;
+    env.win.__xuper.stopLivePreview = () => { stopPreviewCalls++; };
+    // Opening and closing catalog overlay
+    const catOverlay = env.doc.getElementById("desktop-catalog-overlay");
+    env.doc.getElementById("desktop-catalog-fab").click();
+    assert.equal(catOverlay.classList.contains("is-open"), true);
+    assert.ok(stopPreviewCalls >= 1, "openCatalog must stop background live preview audio");
+    env.doc.getElementById("dcat-close").click();
+    assert.equal(catOverlay.classList.contains("is-open"), false);
+
+    // Opening Deportivos hub stops background live preview audio
+    const sportsStub = env.doc.createElement("div");
+    sportsStub.id = "desktop-sports-overlay";
+    sportsStub._loadSportsData = () => {};
+    sportsStub._hasData = () => true;
+    env.doc._register(sportsStub);
+    const prevStop = stopPreviewCalls;
+    env.win.__xuperOpenSports();
+    assert.equal(stopPreviewCalls, prevStop + 1, "openSportsHub must stop background live preview audio");
+    assert.equal(sportsStub.classList.contains("is-open"), true);
+    env.win.__xuperCloseSports();
+    assert.equal(sportsStub.classList.contains("is-open"), false);
+
+    // Exiting a live sports channel returns directly to DEPORTIVOS overlay (preserving state)
+    env.screenPlayer.classList.add("is-active");
+    env.win.__xuperSetReturnToSports(true);
+    const stopBeforeExit = stopPreviewCalls;
+    env.screenPlayer.classList.remove("is-active");
+    assert.equal(sportsStub.classList.contains("is-open"), true, "exiting sports channel MUST reopen DEPORTIVOS");
+    assert.ok(stopPreviewCalls > stopBeforeExit, "returning to DEPORTIVOS stops background preview audio");
+    env.win.__xuperCloseSports();
+
+    // Live volume pill (#dpb-live-volume-wrap) lives directly inside .desktop-player-tools (outside options menu)
+    const liveVolWrap = env.doc.getElementById("dpb-live-volume-wrap");
+    const liveMuteEl = env.doc.getElementById("dpb-live-mute");
+    const liveVolEl = env.doc.getElementById("dpb-live-vol");
+    assert.ok(liveVolWrap && liveMuteEl && liveVolEl, "live volume controls must exist");
+    assert.equal(liveVolWrap.parentNode, env.topTools, "live volume pill must be directly in .desktop-player-tools");
+    env.screenPlayer.classList.add("is-active");
+    liveMuteEl.click();
+    assert.equal(env.video.muted, true, "live mute button toggles muted");
+    liveMuteEl.click();
+    assert.equal(env.video.muted, false, "live mute button toggles unmuted");
+    liveVolEl.value = "40";
+    liveVolEl.dispatchEvent({ type: "input" });
+    assert.equal(env.video.volume, 0.4, "live volume slider adjusts video.volume");
+    assert.equal(env.doc.getElementById("dpb-vol").value, "40", "VOD volume slider stays synced");
+
+    // Regression: Live volume MUST stay visible even after #player-infobar loses .is-active (4s auto-hide)
+    // and even if #vod-infobar-title has stale text from a previous movie!
+    env.video.__xtRawSrc = "http://127.0.0.1:8915/media/live123/stream.m3u8";
+    env.video.src = env.video.__xtRawSrc;
+    env.video.duration = Infinity;
+    env.vodBar.classList.remove("is-active");
+    env.screenPlayer.classList.remove("is-vod");
+    const staleLiveBar = env.doc.getElementById("player-infobar");
+    if (staleLiveBar) staleLiveBar.classList.remove("is-active");
+    const staleTitle = env.doc.getElementById("vod-infobar-title");
+    if (staleTitle) staleTitle.textContent = "Película anterior";
+    env.win.__xuper.state = { playerMode: "live" };
+    env.screenPlayer.dispatchEvent({ type: "mousemove" });
+    assert.notEqual(liveVolWrap.style.display, "none", "live volume pill MUST remain visible after liveBar auto-hide");
+    delete env.win.__xuper.state;
+    if (staleTitle) staleTitle.textContent = "";
+
+    env.video.volume = 1;
+    env.screenPlayer.classList.remove("is-active");
+
+    // Explicit mute shortcut M toggles muted cleanly
+    env.screenPlayer.classList.add("is-active");
+    env.win.dispatchEvent({ type: "keydown", key: "m" });
+    assert.equal(env.video.muted, true, "explicit M shortcut should mute");
+    env.win.dispatchEvent({ type: "keydown", key: "m" });
+    assert.equal(env.video.muted, false, "second M shortcut should unmute");
+  });
+
+  it("frontend cleanup removes TV-only settings, restores #home-notify, and suppresses player-mode-hint", () => {
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    const css = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
+    const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+
+    const yMatch = /Y=\[[\s\S]*?\],Z=/.exec(appJs);
+    assert.ok(yMatch, "Settings array Y must exist");
+    assert.ok(yMatch[0].includes('id:"profile"') && yMatch[0].includes('id:"history"'), "keep profile=0 and history=1");
+    assert.equal(yMatch[0].includes('id:"share"'), false, "remove TV-only share option");
+    assert.equal(yMatch[0].includes('id:"feedback"'), false, "remove TV-only feedback option");
+    assert.equal(yMatch[0].includes('id:"about"'), false, "remove TV-only about option");
+    assert.ok(appJs.includes("function ls(){return;"), "TV mode hint banner ls() must be disabled");
+    assert.equal(appJs.includes("AMARILLO"), false, "TV remote color hints should be updated for PC");
+
+    assert.equal(css.includes(".desktop-global-quit-button"), false, "floating Home Salir removed");
+    assert.match(css, /#home-notify\s*\{[\s\S]*?right:\s*60px\s*!important;/);
+    assert.match(css, /\.desktop-tools-menu\.is-open\s*\{\s*display:\s*flex;/);
+    assert.ok(html.includes('id="desktop-tools-menu-btn"'));
+    assert.ok(html.includes('id="desktop-tools-menu"'));
+    assert.equal(html.includes("home-port-credit"), false, "floating home-port-credit should be removed");
+  });
+
+  it("desktop-media HLS error handler caps broken HTTP 500 level and reloads healthy level", () => {
+    const env = createFakeBrowserEnv();
+    const hlsEvents = {};
+    let startLoadCalls = 0;
+    const fakeHls = {
+      levels: [
+        { width: 640, height: 360, bitrate: 800000 },
+        { width: 1280, height: 720, bitrate: 2000000 },
+        { width: 1920, height: 1080, bitrate: 5000000 }
+      ],
+      currentLevel: 2,
+      nextLevel: -1,
+      loadLevel: -1,
+      autoLevelCapping: -1,
+      on(ev, fn) { hlsEvents[ev] = fn; },
+      attachMedia() {},
+      loadSource() {},
+      startLoad() { startLoadCalls++; },
+      recoverMediaError() {},
+      destroy() {}
+    };
+    function FakeHls() { return fakeHls; }
+    FakeHls.isSupported = () => true;
+    FakeHls.Events = { ERROR: "hlsError", MANIFEST_PARSED: "manifestParsed", LEVEL_SWITCHED: "levelSwitched" };
+    FakeHls.ErrorTypes = { NETWORK_ERROR: "networkError", MEDIA_ERROR: "mediaError" };
+    env.win.Hls = FakeHls;
+
+    const code = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
+    vm.runInNewContext(code, env.win);
+
+    env.win.XuperDesktopMedia.load(env.video, "http://example.com/live/master.m3u8", { isHls: true, isLive: true });
+    // Trigger HTTP 500 on level 2 (1080p)
+    hlsEvents.hlsError("hlsError", {
+      type: "networkError",
+      details: "levelLoadError",
+      fatal: true,
+      level: 2,
+      response: { code: 500 }
+    });
+    assert.equal(fakeHls.autoLevelCapping, 1, "should cap autoLevelCapping down to healthy 720p level 1");
+    assert.equal(fakeHls.nextLevel, 1, "should switch nextLevel to healthy level 1");
+    assert.equal(fakeHls.loadLevel, 1, "should switch loadLevel to healthy level 1");
+    assert.equal(startLoadCalls, 1, "should call hls.startLoad() to recover immediately");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Update disable, M3U quoted-comma parser, circular CDN failover & Kids filter
+// ---------------------------------------------------------------------------
+describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
+  it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
+    assert.equal(pkg.pcVersion, "3.1.0");
+
+    const updater = require(path.join(SERVICE_DIR, "updater.js"));
+    const res = await new Promise((resolve, reject) => {
+      updater.checkUpdate("2.1.0", (err, val) => err ? reject(err) : resolve(val));
+    });
+    assert.equal(res.updateAvailable, false);
+    assert.equal(res.disabled, true);
+    assert.equal(res.currentVersion, "3.1.0");
+
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
+    assert.ok(appJs.includes("function Ya(e){return;"), "Ya() dialog opener must return immediately");
+    assert.ok(appJs.includes("Versión portable actualizada (v3.1.0 PC)"));
+  });
+
+  it("M3U EXTINF parsers handle quoted commas inside attributes and commas in channel names", () => {
+    const sample = [
+      "#EXTM3U",
+      '#EXTINF:-1 tvg-logo="https://a/b.png" http-user-agent="Mozilla/5.0 (KHTML, like Gecko) Chrome/120" group-title="Deportes",ESPN 2, HD',
+      "http://example.com/espn2.m3u8"
+    ].join("\n");
+
+    const liveFallback = require(path.join(SERVICE_DIR, "live-fallback.js"));
+    const tigre = require(path.join(SERVICE_DIR, "tigre-argentina.js"));
+
+    if (typeof liveFallback.parseM3u === "function") {
+      const r1 = liveFallback.parseM3u(sample);
+      assert.equal(r1[0].name, "ESPN 2, HD");
+    } else {
+      const lfSrc = fs.readFileSync(path.join(SERVICE_DIR, "live-fallback.js"), "utf8");
+      assert.ok(lfSrc.includes("inQuote"), "live-fallback.js must track quotes when finding EXTINF comma");
+    }
+    if (typeof tigre.parseM3u === "function") {
+      const r2 = tigre.parseM3u(sample);
+      assert.equal(r2[0].name, "ESPN 2, HD");
+    } else {
+      const taSrc = fs.readFileSync(path.join(SERVICE_DIR, "tigre-argentina.js"), "utf8");
+      assert.ok(taSrc.includes("inQuote"), "tigre-argentina.js must track quotes when finding EXTINF comma");
+    }
+    const magisSrc = fs.readFileSync(path.join(SERVICE_DIR, "magis.js"), "utf8");
+    assert.ok(magisSrc.includes('for(var _q="",i=-1,_ci=8'), "magis.js must track quotes when finding EXTINF comma");
+  });
+
+  it("proxy.js performs circular CDN rotation on HTTP 503 and 403 for live streams", async () => {
+    let primaryStatus = 503;
+    let backupStatus = 200;
+    const primarySrv = http.createServer((_req, res) => {
+      res.writeHead(primaryStatus, { "Content-Type": "text/plain" });
+      res.end("PRIMARY_" + primaryStatus);
+    });
+    const backupSrv = http.createServer((_req, res) => {
+      res.writeHead(backupStatus, { "Content-Type": "text/plain" });
+      res.end("BACKUP_" + backupStatus);
+    });
+    await new Promise((r) => primarySrv.listen(0, "127.0.0.1", r));
+    await new Promise((r) => backupSrv.listen(0, "127.0.0.1", r));
+    const pUrl = `http://127.0.0.1:${primarySrv.address().port}/live.ts`;
+    const bUrl = `http://127.0.0.1:${backupSrv.address().port}/live.ts`;
+
+    const px = require(path.join(SERVICE_DIR, "proxy.js"));
+    await new Promise((resolve, reject) => px.start((err) => err ? reject(err) : resolve()));
+    const tok = px.add(pUrl, {}, 0, "127.0.0.1", [bUrl], true, false);
+    const proxyUrl = `${px.baseUrl()}/media/${tok}/stream.ts`;
+
+    try {
+      // Primary 503 -> rotates to backup 200
+      const r1 = await httpGetBuffer(proxyUrl, 5000);
+      assert.equal(r1.status, 200);
+      assert.equal(r1.body.toString("utf8"), "BACKUP_200");
+
+      // Now backup returns 503 and primary recovered (200) -> rotates circularly back to primary!
+      primaryStatus = 200;
+      backupStatus = 503;
+      const r2 = await httpGetBuffer(proxyUrl, 5000);
+      assert.equal(r2.status, 200);
+      assert.equal(r2.body.toString("utf8"), "PRIMARY_200");
+
+      // Primary 403 on live -> rotates to backup 200
+      primaryStatus = 403;
+      backupStatus = 200;
+      const r3 = await httpGetBuffer(proxyUrl, 5000);
+      assert.equal(r3.status, 200);
+      assert.equal(r3.body.toString("utf8"), "BACKUP_200");
+    } finally {
+      primarySrv.closeAllConnections && primarySrv.closeAllConnections();
+      backupSrv.closeAllConnections && backupSrv.closeAllConnections();
+      await new Promise((r) => primarySrv.close(r));
+      await new Promise((r) => backupSrv.close(r));
+      px.close();
+    }
+  });
+
+  it("moviezone.isSafeForKids filters adult titles/ratings and live channel search/poster rescue are wired", () => {
+    const mz = require(path.join(SERVICE_DIR, "moviezone.js"));
+    assert.equal(mz.isSafeForKids({ title: "Toy Story 4", genres: ["Animación", "Familia"] }), true);
+    assert.equal(mz.isSafeForKids({ title: "Película XXX Sin Censura", genres: ["Adultos"] }), false);
+    assert.equal(mz.isSafeForKids({ title: "Terror Urbano", rating: "TV-MA" }), false);
+    assert.equal(mz.isSafeForKids({ title: "Hentai OVA", genres: ["Anime"] }), false);
+
+    const mzSrc = fs.readFileSync(path.join(SERVICE_DIR, "moviezone.js"), "utf8");
+    assert.ok(mzSrc.includes("No disponible temporalmente (sin señal de video activa)"));
+
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.ok(appJs.includes('k.addEventListener("click"'), "search toolbar button must have direct click handler");
+    assert.ok(appJs.includes('i.addEventListener("click"'), "Limpiar button must have direct click handler");
+    assert.ok(appJs.includes("var _first=_ks[0];ee.channel=_first"), "Enter in search should play first matching channel");
+
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    assert.ok(ctrlSrc.includes('fbApplied'), "broken poster rescue must guard against infinite error loops");
+    assert.ok(ctrlSrc.includes("No disponible temporalmente:"));
+
+    const css = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
+    assert.match(css, /#screen-player\.is-active\s+\.desktop-tool-button[\s\S]*?backdrop-filter:\s*none\s*!important/);
+  });
+});
+
+describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir cleanup & DEPORTIVOS hub", () => {
+  it("service/sports normalizes ESPN team & tournament events, loads local sports channels, and matches broadcasts", () => {
+    const sports = require(path.join(SERVICE_DIR, "sports.js"));
+    assert.ok(Array.isArray(sports.SPORT_CATALOG) && sports.SPORT_CATALOG.length >= 8);
+
+    const soccerEvents = sports.normalizeEspnPayload(sports.SPORT_CATALOG[0], {
+      leagues: [{ abbreviation: "ENG.1" }],
+      events: [
+        {
+          id: "e1",
+          name: "Chelsea vs Arsenal",
+          shortName: "CHE @ ARS",
+          date: "2026-12-20T18:00Z",
+          competitions: [{
+            id: "c1",
+            status: { type: { state: "in", shortDetail: "67'" } },
+            broadcasts: [{ names: ["ESPN"] }],
+            geoBroadcasts: [{ media: { shortName: "ESPN 2" } }],
+            competitors: [
+              { homeAway: "home", score: "2", team: { shortDisplayName: "Arsenal", logo: "https://x/ars.png" } },
+              { homeAway: "away", score: "1", team: { shortDisplayName: "Chelsea", logo: "https://x/che.png" } }
+            ]
+          }]
+        },
+        {
+          id: "e2",
+          name: "Finished Match",
+          date: "2026-12-20T12:00Z",
+          competitions: [{
+            id: "c2",
+            status: { type: { state: "post", shortDetail: "FT" } },
+            competitors: [
+              { homeAway: "home", score: "3", team: { shortDisplayName: "Real Madrid" } },
+              { homeAway: "away", score: "0", team: { shortDisplayName: "Sevilla" } }
+            ]
+          }]
+        }
+      ]
+    });
+    assert.equal(soccerEvents.length, 2);
+    assert.equal(soccerEvents[0].state, "live");
+    assert.equal(soccerEvents[0].home.name, "Arsenal");
+    assert.equal(soccerEvents[0].away.score, "1");
+    assert.deepEqual(soccerEvents[0].broadcasts, ["ESPN", "ESPN 2"]);
+    assert.equal(soccerEvents[1].state, "finished");
+
+    const tennisMeta = sports.SPORT_CATALOG.find((s) => s.id === "tennis");
+    const tennisEvents = sports.normalizeEspnPayload(tennisMeta, {
+      events: [{
+        id: "t1",
+        name: "ATP Finals",
+        groupings: [{
+          grouping: { displayName: "Final" },
+          competitions: [{
+            id: "tc1",
+            status: { type: { state: "pre", shortDetail: "18:00" } },
+            competitors: [
+              { athlete: { displayName: "Carlos Alcaraz", flag: { href: "https://x/esp.png" } } },
+              { athlete: { displayName: "Jannik Sinner", flag: { href: "https://x/ita.png" } } }
+            ]
+          }]
+        }]
+      }]
+    });
+    assert.equal(tennisEvents.length, 1);
+    assert.equal(tennisEvents[0].state, "upcoming");
+    assert.equal(tennisEvents[0].away.name, "Carlos Alcaraz");
+
+    const backup = sports.loadBackupSportsChannels();
+    assert.ok(backup.length > 50, "local fb_iptv_sports.json should provide >50 sports channels");
+
+    const matched = sports.matchChannelsForEvent(
+      { broadcasts: ["Fox", "ESPN", "NBA"] },
+      [
+        { channelCode: "c1", name: "Random News", streamUrl: "http://a/1.m3u8", source: "iptv" },
+        { channelCode: "c2", name: "Fox Sports 1 HD", streamUrl: "http://a/2.m3u8", source: "argentina" },
+        { channelCode: "c3", name: "ESPN Premium", streamUrl: "http://a/3.m3u8", source: "argentina" },
+        { channelCode: "cyx_NBA", name: "NBA FHD", streamUrl: "", source: "magis" }
+      ]
+    );
+    assert.equal(matched.length, 3);
+    assert.equal(matched[0].name, "Fox Sports 1 HD");
+    assert.equal(matched[1].name, "ESPN Premium");
+    assert.equal(matched[2].name, "NBA FHD");
+    assert.equal(matched[2].channelCode, "cyx_NBA", "must match Magis channelCode-only channels");
+
+    // Verify background TV audio stop & latency optimizations in app.js / ffmpeg-relay.js
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.ok(appJs.includes('("home"!==e||0!==ee.tab)&&Ha()'), "qt() must stop preview on leaving Home");
+    assert.ok(appJs.includes("(Oe||gl(),Ha(),ee.playerMode=e"), "ps() must stop preview for VOD too");
+    assert.ok(appJs.includes("stopLivePreview:Ha"), "__xuper must expose stopLivePreview");
+    assert.ok(appJs.includes("window.XuperDesktopMedia.stop(Sa)"), "Ha() must stop XuperDesktopMedia on Sa");
+    assert.ok(appJs.includes("a>18e4||Fe.ended||Fe.readyState<2"), "pause resume window should be 3 min");
+
+    const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
+    assert.ok(relaySrc.includes("+fastseek"), "ffmpeg-relay should enable +fastseek");
+    assert.ok(relaySrc.includes('"200000"'), "ffmpeg-relay should use 200ms frag_duration");
+  });
+
+  it("DEPORTIVOS tab & playLiveChannel are wired cleanly in app.js and desktop-controls.js", () => {
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.ok(appJs.includes('{label:"DEPORTIVOS",page:-1,icon:"sports",action:"sports"}'));
+    assert.ok(appJs.includes('1===Q[s].page&&e.appendChild(a("div","tabs-group","Explorar"))'));
+    assert.ok(appJs.includes("window.__xuperOpenSports"));
+    assert.ok(appJs.includes("playLiveChannel:function(ch)"));
+    assert.ok(appJs.includes("SPIDERMONKEY TV"));
+
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    assert.ok(ctrlSrc.includes('overlay.id = "desktop-sports-overlay"'));
+    assert.ok(ctrlSrc.includes("Buscar equipo, liga o canal..."));
+    assert.ok(ctrlSrc.includes('id="dsports-events-grid"'));
+    assert.ok(ctrlSrc.includes('id="dsports-channels-grid"'));
+    assert.ok(ctrlSrc.includes("window.__xuperOpenSports = openSportsHub"));
+    const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+    assert.equal(html.includes('id="desktop-fix-video"'), false, "manual Reparar vídeo button should be removed");
+    assert.ok(ctrlSrc.includes("Optimizando imagen a H.264 automáticamente"), "auto codec repair message present");
+    assert.ok(ctrlSrc.includes("code === 3 || code === 4"), "auto codec repair triggers on decode/src error");
+    assert.ok(ctrlSrc.includes("hasStartOffset ? 7500 : 4500"), "auto codec repair uses faster 4.5s/7.5s timeout");
+    assert.equal(ctrlSrc.includes("Number(v.currentTime || 0) > 0"), false, "auto repair must rescue audio-only black-screen streams too");
+
+    assert.ok(ctrlSrc.includes('id = "desktop-settings-quit"'));
+  });
+
+  it("main.js, preload.js, and CSS enforce custom Obsidian Electric Blue popups & zero legacy reds in desktop-patches.css", () => {
+    const mainSrc = fs.readFileSync(path.join(APP_DIR, "main.js"), "utf8");
+    const preloadSrc = fs.readFileSync(path.join(APP_DIR, "preload.js"), "utf8");
+    assert.ok(mainSrc.includes('send("xuper:app:confirm-quit")'));
+    assert.ok(mainSrc.includes('ipcMain.handle("xuper:app:confirm-quit-ok"'));
+    assert.ok(mainSrc.includes('title: "SpiderMonkey TV"'));
+    assert.ok(preloadSrc.includes("confirmQuit:"));
+    assert.ok(preloadSrc.includes("onConfirmQuit:"));
+
+    const themeCss = fs.readFileSync(path.join(UI_DIR, "css", "disney-theme.css"), "utf8");
+    for (const sel of [
+      ".dialog-addons-box",
+      ".dialog-url-kb-box",
+      ".dialog-playsettings-box",
+      ".dialog-update-box",
+      ".season-popup",
+      ".catalog-filter-dialog",
+      ".pc-favorite-confirm",
+      ".toast"
+    ]) {
+      assert.ok(themeCss.includes(sel), "disney-theme.css must theme " + sel);
+    }
+
+    const patchCss = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
+    assert.equal(/#(?:9b171e|e50914|d21525)/i.test(patchCss), false, "desktop-patches.css must have zero legacy red overrides");
+    assert.ok(patchCss.includes(".welcome-spidermonkey-svg"));
+  });
+
+  it("SpiderMonkey TV rebrand, animated SpiderMonkey+TV SVG splash, and valid PNG/ICO assets exist", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
+    assert.equal(pkg.productName, "SpiderMonkey TV");
+    assert.equal(pkg.name, "xupertv-3196-pc", "keep package name to preserve %APPDATA% user data");
+
+    const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+    assert.ok(html.includes("<title>SpiderMonkey TV</title>"));
+    assert.ok(html.includes("welcome-spidermonkey-svg"));
+    assert.ok(html.includes("sm-web-strand"));
+    assert.ok(html.includes("sm-monkey"));
+    assert.ok(html.includes("sm-tv"));
+    assert.equal(html.includes("welcome-cat-svg"), false, "old cat SVG must be replaced");
+
+    const launcher = fs.readFileSync(path.join(ROOT, "INICIAR SPIDERMONKEY TV.bat"), "utf8");
+    assert.ok(launcher.includes("SpiderMonkey TV"));
+
+    for (const [rel, w, h] of [
+      ["ui/images/logo-mark.png", 256, 256],
+      ["ui/images/icon-large.png", 130, 130],
+      ["ui/images/icon.png", 80, 80]
+    ]) {
+      const b = fs.readFileSync(path.join(APP_DIR, rel));
+      assert.equal(b.slice(1, 4).toString("ascii"), "PNG", rel + " must be a valid PNG");
+      assert.equal(b.readUInt32BE(16), w, rel + " width");
+      assert.equal(b.readUInt32BE(20), h, rel + " height");
+    }
+
+    const ico = fs.readFileSync(path.join(APP_DIR, "build", "icon.ico"));
+    assert.equal(ico.readUInt16LE(0), 0, "ICO reserved");
+    assert.equal(ico.readUInt16LE(2), 1, "ICO type=icon");
+    assert.equal(ico.readUInt16LE(4), 6, "ICO should contain 6 sizes");
+  });
+});

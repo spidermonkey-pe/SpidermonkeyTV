@@ -1,0 +1,7 @@
+{
+  "name": "com.webosflux.xuptertv.fidelity.service",
+  "version": "3.1.97",
+  "description": "XuperTV portal catalog and playback resolver",
+  "main": "index.js",
+  "private": true
+}

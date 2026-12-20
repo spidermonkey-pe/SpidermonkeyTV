@@ -1,0 +1,11 @@
+XUPER TV 3.1.96 PC (Port Windows)
+
+Adaptacion nativa para Windows de Xuper Port webOS v3.1.96 (sin celular ni emuladores).
+Incluye:
+- Catalogo principal Xuper v3.1.96 + respaldo automatico MovieZone + canales TvPlus
+- Reproductor nativo HLS.js + MPEG-TS + Modo Fluido con FFmpeg
+- Controles de PC (mouse, teclado, F11 pantalla completa, transmision DLNA)
+- Puertos propios: API 127.0.0.1:8915, Relay 127.0.0.1:8795
+
+COMO USARLO
+Ejecuta "INICIAR XUPERTV 3.1.96.bat" (o data\XuperTV 3.1.96.exe).

@@ -1,0 +1,22 @@
+# Runtime Electron binaries & large installers (distribute via GitHub Releases)
+data/*.exe
+data/*.dll
+data/*.pak
+data/*.bin
+data/*.dat
+data/*.json
+data/locales/
+data/LICENSE*
+data/LICENSES*
+
+# Installed dependencies inside unpacked app (use npm install inside data/resources/app)
+data/resources/app/node_modules/
+
+# Build output & caches
+release/
+dist/
+out/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

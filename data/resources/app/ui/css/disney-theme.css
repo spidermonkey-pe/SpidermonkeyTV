@@ -1,0 +1,482 @@
+/* ============================================================================
+   Super TV — Disney+ Inspired Modern Theme (Pure CSS, Zero Playback Impact)
+   ============================================================================ */
+
+:root {
+  --dplus-bg-top: #1c2b4f;
+  --dplus-bg-mid: #0f1629;
+  --dplus-bg-deep: #070b14;
+  --dplus-surface: rgba(20, 29, 52, 0.76);
+  --dplus-surface-hover: rgba(34, 49, 86, 0.88);
+  --dplus-border: rgba(249, 249, 249, 0.14);
+  --dplus-border-focus: rgba(249, 249, 249, 0.94);
+  --dplus-blue: #0072d2;
+  --dplus-blue-bright: #00a8ff;
+  --dplus-blue-glow: rgba(0, 114, 210, 0.48);
+  --dplus-text: #f9f9f9;
+  --dplus-muted: #a6b4cf;
+}
+
+/* --- Global Canvas & Typography ------------------------------------------ */
+html,
+body {
+  background: var(--dplus-bg-deep) !important;
+  color: var(--dplus-text) !important;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif !important;
+  -webkit-font-smoothing: antialiased;
+}
+
+#screen-welcome,
+#screen-home,
+#screen-detail,
+#screen-search,
+#screen-section,
+#screen-settings {
+  background: radial-gradient(ellipse 115% 85% at 50% -12%, var(--dplus-bg-top) 0%, var(--dplus-bg-mid) 46%, var(--dplus-bg-deep) 100%) !important;
+}
+
+/* --- Welcome Screen ------------------------------------------------------ */
+#screen-welcome .welcome-name {
+  letter-spacing: 1.5px !important;
+  text-shadow: 0 6px 32px rgba(0, 114, 210, 0.55) !important;
+}
+#screen-welcome .welcome-loader-fill {
+  background: linear-gradient(90deg, #0072d2 0%, #00c6ff 100%) !important;
+  box-shadow: 0 0 18px rgba(0, 198, 255, 0.85) !important;
+}
+
+/* --- Sidebar & Navigation Tabs (Frosted Glass) --------------------------- */
+.home-sidebar-bg {
+  background: linear-gradient(90deg, rgba(8, 12, 24, 0.94) 0%, rgba(12, 19, 38, 0.82) 72%, rgba(12, 19, 38, 0) 100%) !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+}
+.home-tabs .tab-item {
+  border-radius: 12px !important;
+  transition: background 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease !important;
+}
+.home-tabs .tab-item:hover,
+.home-tabs .tab-item.is-focused {
+  background: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: inset 0 0 0 1.5px rgba(249, 249, 249, 0.65), 0 8px 24px rgba(0, 0, 0, 0.35) !important;
+}
+.home-tabs .tab-item.is-active .tab-pill,
+.home-tabs .tab-item.is-current .tab-pill {
+  background: linear-gradient(180deg, #00c6ff, #0072d2) !important;
+  box-shadow: 0 0 14px rgba(0, 168, 255, 0.8) !important;
+}
+.home-port-credit {
+  color: rgba(249, 249, 249, 0.86) !important;
+  letter-spacing: 0.6px !important;
+}
+.home-port-credit span {
+  background: linear-gradient(135deg, #0072d2, #00b4ff) !important;
+  color: #fff !important;
+  border-radius: 6px !important;
+  padding: 2px 7px !important;
+  font-weight: 700 !important;
+}
+
+/* --- Poster Cards (Disney+ Signature Lift & Luminous Border) ------------- */
+.poster {
+  border-radius: 12px !important;
+  overflow: hidden !important;
+  background: rgba(18, 27, 48, 0.72) !important;
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.52) !important;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease !important;
+}
+.poster .p-img {
+  border-radius: 12px !important;
+}
+.poster:hover,
+.poster.is-focused {
+  transform: scale(1.06) !important;
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.76), 0 0 0 3px var(--dplus-border-focus), 0 0 26px var(--dplus-blue-glow) !important;
+  z-index: 45 !important;
+}
+.poster.is-focused::after {
+  border-color: var(--dplus-border-focus) !important;
+  border-radius: 12px !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5) !important;
+}
+.poster .p-shade {
+  background: linear-gradient(to top, rgba(7, 11, 22, 0.94) 0%, rgba(7, 11, 22, 0.45) 55%, transparent 100%) !important;
+}
+.poster .p-title {
+  font-weight: 600 !important;
+  letter-spacing: 0.2px !important;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.85) !important;
+}
+.poster .p-score {
+  background: rgba(9, 15, 30, 0.78) !important;
+  backdrop-filter: blur(8px) !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  border-radius: 8px !important;
+  color: #38bdf8 !important;
+  font-weight: 700 !important;
+}
+
+/* --- Universal Disney+ Focus Language (Replaces Old Red) ----------------- */
+.settings-item.is-focused,
+.pb-opt.is-focused,
+.dps-btn.is-focused,
+.psv-btn.is-focused,
+.da-btn.is-focused,
+.da-exit-btn.is-focused,
+.dps-exit-btn.is-focused,
+.dps-switch.is-focused,
+.sp-switch.is-focused,
+.subs-pill.is-focused,
+.detail-buttons .focusable.is-focused,
+.detail-buttons button:hover {
+  box-shadow: 0 0 0 2.5px rgba(249, 249, 249, 0.94), 0 0 22px var(--dplus-blue-glow) !important;
+}
+
+.subs-pill.is-checked,
+.pb-opt.is-checked,
+.dps-btn.is-checked,
+.settings-item.is-active {
+  background: linear-gradient(135deg, #0072d2, #0095ff) !important;
+  border-color: rgba(255, 255, 255, 0.4) !important;
+  color: #fff !important;
+}
+
+/* --- Detail Screen Buttons (Disney+ Crisp White / Blue CTAs) ------------- */
+.detail-buttons .focusable,
+.detail-buttons button {
+  border-radius: 10px !important;
+  background: var(--dplus-surface) !important;
+  border: 1px solid var(--dplus-border) !important;
+  backdrop-filter: blur(12px) !important;
+  color: var(--dplus-text) !important;
+  transition: transform 0.16s ease, background 0.16s ease, box-shadow 0.16s ease !important;
+}
+.detail-buttons .focusable:first-child,
+.detail-buttons button:first-child {
+  background: linear-gradient(135deg, #0072d2 0%, #0099ff 100%) !important;
+  color: #ffffff !important;
+  font-weight: 800 !important;
+  border-color: rgba(255, 255, 255, 0.55) !important;
+  box-shadow: 0 6px 22px rgba(0, 114, 210, 0.45) !important;
+}
+.detail-buttons .focusable:first-child *,
+.detail-buttons button:first-child * {
+  color: #ffffff !important;
+}
+.detail-buttons .focusable:first-child:hover,
+.detail-buttons .focusable:first-child.is-focused,
+.detail-buttons button:first-child:hover {
+  background: linear-gradient(135deg, #0b84eb 0%, #1eb0ff 100%) !important;
+  transform: scale(1.04) !important;
+  box-shadow: 0 10px 28px rgba(0, 168, 255, 0.62) !important;
+}
+
+/* --- Player Top Toolbar (Frosted Glass Pills) ---------------------------- */
+.desktop-tool-button {
+  background: rgba(14, 21, 39, 0.72) !important;
+  backdrop-filter: blur(16px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(140%) !important;
+  border: 1px solid rgba(249, 249, 249, 0.2) !important;
+  border-radius: 12px !important;
+  font-weight: 600 !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38) !important;
+}
+.desktop-tool-button:hover,
+.desktop-tool-button.is-focused,
+.desktop-tool-button:focus-visible {
+  background: linear-gradient(135deg, #0072d2, #0099ff) !important;
+  border-color: rgba(255, 255, 255, 0.88) !important;
+  box-shadow: 0 8px 26px rgba(0, 114, 210, 0.55) !important;
+}
+
+/* --- Player Bottom HUD & Disney+ Seekbar (Clean Gradient, NO Blur Box) --- */
+#player-vod-infobar,
+.vod-infobar {
+  background: linear-gradient(to top, rgba(6, 10, 22, 0.92) 0%, rgba(10, 16, 32, 0.58) 48%, rgba(10, 16, 32, 0) 100%) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+#vod-seekbar,
+.vod-seekbar {
+  height: 7px !important;
+  border-radius: 999px !important;
+  background: rgba(255, 255, 255, 0.2) !important;
+  transition: height 0.14s ease !important;
+}
+#vod-seekbar:hover,
+#vod-seekbar.is-scrubbing {
+  height: 10px !important;
+}
+#vod-seek-buffered,
+.vod-seek-buffered {
+  background: rgba(180, 215, 255, 0.32) !important;
+  border-radius: 999px !important;
+}
+#vod-seek-progress,
+.vod-seek-progress {
+  background: linear-gradient(90deg, #0072d2 0%, #00b8ff 100%) !important;
+  border-radius: 999px !important;
+  box-shadow: 0 0 14px rgba(0, 184, 255, 0.65) !important;
+}
+#vod-seek-thumb,
+.vod-seek-thumb {
+  background: #ffffff !important;
+  border: 2px solid #00b8ff !important;
+  box-shadow: 0 0 14px rgba(0, 184, 255, 0.95) !important;
+}
+#dpb-hover-time,
+.dpb-hover-time {
+  background: rgba(12, 20, 40, 0.92) !important;
+  border: 1px solid rgba(0, 184, 255, 0.55) !important;
+  border-radius: 8px !important;
+  color: #f9f9f9 !important;
+  font-weight: 700 !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55) !important;
+}
+
+/* --- Player Control Buttons (Modern Glass + Disney+ Blue Play) ----------- */
+.dpb-btn {
+  background: rgba(255, 255, 255, 0.09) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  border-radius: 10px !important;
+  color: #f9f9f9 !important;
+  backdrop-filter: blur(10px) !important;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.14s ease !important;
+}
+.dpb-btn:hover {
+  background: rgba(0, 114, 210, 0.42) !important;
+  border-color: rgba(255, 255, 255, 0.65) !important;
+  transform: translateY(-1px) !important;
+}
+.dpb-btn.dpb-play {
+  background: linear-gradient(135deg, #0072d2 0%, #00a8ff 100%) !important;
+  border-color: rgba(255, 255, 255, 0.45) !important;
+  box-shadow: 0 4px 18px rgba(0, 114, 210, 0.55) !important;
+}
+.dpb-btn.dpb-play:hover {
+  filter: brightness(1.12) !important;
+  box-shadow: 0 6px 24px rgba(0, 168, 255, 0.72) !important;
+}
+.dpb-btn.dpb-subs.is-on {
+  background: rgba(0, 168, 255, 0.25) !important;
+  border-color: #00b8ff !important;
+  color: #e0f6ff !important;
+}
+.dpb-vol {
+  accent-color: #00a8ff !important;
+}
+.dpb-speed-menu {
+  background: rgba(12, 19, 36, 0.94) !important;
+  backdrop-filter: blur(18px) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.68) !important;
+}
+.dpb-speed-opt.is-active,
+.dpb-speed-opt:hover {
+  background: linear-gradient(135deg, #0072d2, #0099ff) !important;
+  color: #fff !important;
+}
+
+/* --- Mode Hint Banner & Cast Modal --------------------------------------- */
+.player-mode-hint {
+  background: rgba(12, 20, 40, 0.88) !important;
+  backdrop-filter: blur(16px) !important;
+  border: 1px solid rgba(0, 184, 255, 0.42) !important;
+  border-radius: 14px !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55) !important;
+}
+.player-mode-hint .pmh-title {
+  color: #38bdf8 !important;
+}
+
+.desktop-cast-panel {
+  background: linear-gradient(155deg, #16223e 0%, #0b1122 100%) !important;
+  border: 1px solid rgba(249, 249, 249, 0.16) !important;
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.75), 0 0 40px rgba(0, 114, 210, 0.22) !important;
+}
+.desktop-cast-kicker {
+  color: #38bdf8 !important;
+}
+.desktop-cast-device-action,
+.desktop-cast-close:hover {
+  background: linear-gradient(135deg, #0072d2, #0099ff) !important;
+}
+.desktop-cast-device:hover,
+.desktop-cast-device.is-focused {
+  background: rgba(0, 114, 210, 0.35) !important;
+  border-color: rgba(255, 255, 255, 0.8) !important;
+}
+
+/* --- Unified Popups, Modals, Dialogs & Toasts (Obsidian Electric Blue) --- */
+.dialog-addons-overlay,
+.dialog-url-kb-overlay,
+.dialog-playsettings-overlay,
+.dialog-update-overlay,
+.desktop-cast-overlay,
+.desktop-catalog-overlay,
+.desktop-quit-overlay {
+  background: rgba(4, 8, 18, 0.78) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+}
+
+.dialog-addons-box,
+.dialog-url-kb-box,
+.dialog-playsettings-box,
+.dialog-update-box,
+.season-popup,
+.catalog-filter-dialog,
+.pc-favorite-confirm,
+.player-categories,
+.player-episodes,
+.player-playsetting-view,
+.dcat-shell {
+  background: linear-gradient(155deg, rgba(22, 34, 62, 0.97) 0%, rgba(11, 17, 34, 0.98) 100%) !important;
+  border: 1px solid rgba(56, 189, 248, 0.28) !important;
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.78), 0 0 38px rgba(0, 114, 210, 0.22) !important;
+  color: var(--dplus-text) !important;
+  border-radius: 18px !important;
+}
+
+.da-title,
+.url-kb-title,
+.dps-header,
+.du-title,
+.catalog-filter-title,
+.pcat-title,
+.pe-title {
+  color: #ffffff !important;
+}
+
+.da-subtitle,
+.url-kb-subtitle,
+.du-subtitle,
+.catalog-filter-sub,
+.pcat-sub,
+.pe-sub {
+  color: var(--dplus-muted) !important;
+}
+
+.da-section-title,
+.du-section-title,
+.catalog-filter-section-label,
+.pe-col-label {
+  color: #38bdf8 !important;
+}
+
+.da-input,
+.url-kb-input,
+.dcat-search {
+  background: rgba(8, 13, 27, 0.92) !important;
+  border: 1px solid rgba(56, 189, 248, 0.3) !important;
+  color: #f4f8ff !important;
+  border-radius: 10px !important;
+}
+.da-input:focus,
+.url-kb-input:focus,
+.dcat-search:focus {
+  border-color: #00b8ff !important;
+  box-shadow: 0 0 0 3px rgba(0, 168, 255, 0.25) !important;
+}
+
+.da-preset-item,
+.da-installed-item,
+.catalog-filter-card,
+.pcat-tile,
+.pe-ep,
+.pe-season,
+.season-popup-item {
+  background: rgba(16, 26, 50, 0.82) !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  border-radius: 12px !important;
+  color: #f4f8ff !important;
+}
+.da-preset-item:hover,
+.da-installed-item:hover,
+.catalog-filter-option.is-focused,
+.catalog-filter-genre.is-focused,
+.pcat-tile.is-focused,
+.pcat-tile:hover,
+.pe-ep.is-focused,
+.pe-ep:hover,
+.pe-season.is-focused,
+.pe-season:hover,
+.season-popup-item.is-focused,
+.season-popup-item:hover {
+  background: rgba(0, 114, 210, 0.36) !important;
+  border-color: rgba(255, 255, 255, 0.82) !important;
+  box-shadow: 0 0 18px rgba(0, 168, 255, 0.32) !important;
+}
+
+.da-btn,
+.da-preset-btn,
+.da-exit-btn,
+.url-kb-act-btn,
+.dps-btn,
+.dps-exit-btn,
+.du-btn-secondary,
+.pcat-close,
+.dcat-pill {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  color: #eef5ff !important;
+  border-radius: 10px !important;
+}
+
+.da-btn-add,
+.da-btn-write,
+.url-kb-save-btn,
+.du-badge,
+.du-btn-primary,
+.dps-btn.is-selected,
+.dps-switch.is-on,
+.dcat-pill.is-active,
+.pe-season.is-selected,
+.catalog-filter-option.is-selected,
+.catalog-filter-genre.is-selected {
+  background: linear-gradient(135deg, #0072d2, #00a8ff) !important;
+  border-color: rgba(255, 255, 255, 0.55) !important;
+  color: #ffffff !important;
+  box-shadow: 0 6px 20px rgba(0, 114, 210, 0.42) !important;
+}
+
+.du-progress-bar-fill {
+  background: linear-gradient(90deg, #0072d2, #00c6ff) !important;
+}
+
+.url-kb-key {
+  background: rgba(16, 26, 50, 0.9) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  color: #f4f8ff !important;
+  border-radius: 9px !important;
+}
+.url-kb-key:hover,
+.url-kb-key.is-focused {
+  background: linear-gradient(135deg, #0072d2, #00a8ff) !important;
+  border-color: #ffffff !important;
+}
+
+.toast {
+  background: linear-gradient(135deg, rgba(16, 26, 50, 0.96), rgba(9, 15, 30, 0.96)) !important;
+  border: 1px solid rgba(56, 189, 248, 0.45) !important;
+  color: #f4f8ff !important;
+  border-radius: 12px !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65), 0 0 22px rgba(0, 114, 210, 0.28) !important;
+}
+
+/* --- Subtle Scrollbars --------------------------------------------------- */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.04);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 160, 220, 0.35);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 168, 255, 0.72);
+}
