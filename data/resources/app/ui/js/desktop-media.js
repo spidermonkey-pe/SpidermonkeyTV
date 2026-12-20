@@ -92,33 +92,38 @@
     if (isHls && window.Hls && window.Hls.isSupported()) {
       var hls = new window.Hls({
         enableWorker: true,
+        progressive: true,
         lowLatencyMode: false,
         capLevelToPlayerSize: false,
-        abrEwmaDefaultEstimate: 6000000,
+        abrEwmaDefaultEstimate: 12000000,
         startFragPrefetch: true,
         startLevel: -1,
-        liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 6,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 30,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 10,
+        maxLiveSyncPlaybackRate: 1.08,
+        maxBufferLength: 45,
+        maxMaxBufferLength: 90,
+        backBufferLength: 20,
         frontBufferFlushThreshold: 90,
-        maxBufferHole: 1.5,
-        nudgeOffset: 0.15,
-        nudgeMaxRetry: 12,
-        highBufferWatchdogPeriod: 2,
-        maxStarvationDelay: 4,
+        maxBufferHole: 2.5,
+        nudgeOffset: 0.2,
+        nudgeMaxRetry: 16,
+        highBufferWatchdogPeriod: 1.5,
+        maxStarvationDelay: 3,
         maxFragLookUpTolerance: 0.25,
-        manifestLoadingTimeOut: 15000,
+        manifestLoadingTimeOut: 10000,
         manifestLoadingMaxRetry: 6,
-        levelLoadingTimeOut: 15000,
+        manifestLoadingRetryDelay: 350,
+        levelLoadingTimeOut: 9000,
         levelLoadingMaxRetry: 6,
-        fragLoadingTimeOut: 20000,
+        levelLoadingRetryDelay: 350,
+        fragLoadingTimeOut: 9000,
         fragLoadingMaxRetry: 8,
-        fragLoadingRetryDelay: 500
+        fragLoadingRetryDelay: 350
       });
       var netRetries = 0;
       var mediaRetries = 0;
+      var lastLiveKickAt = 0;
       var failedLevels = {};
       function pickHealthyLevel(excludeIdx) {
         var bestIdx = -1, bestScore = -1;
@@ -158,19 +163,23 @@
             }
           }
         }
-        // Auto-unstuck non-fatal bufferStalledError ONLY when there is a real forward PTS gap
+        // Auto-unstuck non-fatal bufferStalledError: jump small gaps or gently kick live loader
         if (!data.fatal && data.details === "bufferStalledError" && !video.paused) {
           try {
             var cur = video.currentTime || 0;
             if (video.buffered && video.buffered.length) {
               for (var bi = 0; bi < video.buffered.length; bi++) {
                 var bs = video.buffered.start(bi);
-                if (bs > cur + 0.1 && bs - cur < 4.0) {
+                if (bs > cur + 0.05 && bs - cur < 12.0) {
                   video.currentTime = bs + 0.05;
                   play(video);
                   return;
                 }
               }
+            }
+            if (options.isLive && Date.now() - lastLiveKickAt > 3000) {
+              lastLiveKickAt = Date.now();
+              hls.startLoad();
             }
           } catch (_) {}
           return;
@@ -230,11 +239,11 @@
       }, {
         enableWorker: true,
         enableStashBuffer: true,
-        stashInitialSize: tsIsLive ? 512 : 1024,
+        stashInitialSize: tsIsLive ? 768 : 1024,
         lazyLoad: !tsIsLive,
         liveBufferLatencyChasing: false,
-        liveBufferLatencyMaxLatency: 12,
-        liveBufferLatencyMinRemain: 3.0
+        liveBufferLatencyMaxLatency: 14,
+        liveBufferLatencyMinRemain: 4.0
       });
       var onDecodeErr = null;
       if (!alreadyTranscoded) {

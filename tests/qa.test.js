@@ -1149,7 +1149,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.0");
+    assert.equal(pkg.pcVersion, "3.1.1");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1157,7 +1157,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.0");
+    assert.equal(res.currentVersion, "3.1.1");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -1448,5 +1448,97 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
     assert.equal(ico.readUInt16LE(0), 0, "ICO reserved");
     assert.equal(ico.readUInt16LE(2), 1, "ICO type=icon");
     assert.equal(ico.readUInt16LE(4), 6, "ICO should contain 6 sizes");
+  });
+
+  it("proxy.js prefetches live HLS segments in parallel into RAM cache, serves HIT, and clears cleanly", async () => {
+    const px = require(path.join(SERVICE_DIR, "proxy.js"));
+    const segPayload = Buffer.alloc(188 * 12, 0x47);
+    let segHits = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/live.m3u8") {
+        const body = [
+          "#EXTM3U",
+          "#EXT-X-VERSION:3",
+          "#EXT-X-TARGETDURATION:4",
+          "#EXTINF:4.000,",
+          "seg1.ts",
+          "#EXTINF:4.000,",
+          "seg2.ts",
+          "#EXTINF:4.000,",
+          "seg3.ts",
+          "#EXTINF:4.000,",
+          "seg4.ts"
+        ].join("\n") + "\n";
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      if (/^\/seg[1-4]\.ts$/.test(req.url)) {
+        segHits++;
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": segPayload.length });
+        res.end(segPayload);
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const srvPort = srv.address().port;
+    await new Promise((resolve, reject) => px.start((err) => (err ? reject(err) : resolve())));
+    try {
+      const tok = px.add(`http://127.0.0.1:${srvPort}/live.m3u8`, {}, 0, "127.0.0.1", null, true, false);
+      const manifestUrl = `${px.baseUrl()}/media/${tok}/stream.m3u8`;
+      const manifestRes = await new Promise((resolve, reject) => {
+        http.get(manifestUrl, (res) => {
+          let b = ""; res.setEncoding("utf8");
+          res.on("data", (c) => { b += c; });
+          res.on("end", () => resolve({ status: res.statusCode, body: b }));
+        }).on("error", reject);
+      });
+      assert.equal(manifestRes.status, 200);
+      const segUrls = manifestRes.body.split(/\r?\n/).filter((l) => /^http:\/\/127\.0\.0\.1:/.test(l));
+      assert.equal(segUrls.length, 4);
+
+      // Give parallel prefetcher a brief window to cache the last segments
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(px.cacheStats().items >= 2, "parallel prefetcher should cache live segments in RAM");
+      assert.ok(segHits >= 2, "origin server should have received parallel prefetch requests");
+
+      // Fetch the latest segment -> must be served straight from RAM (X-Proxy-Cache: HIT)
+      const latestSeg = await new Promise((resolve, reject) => {
+        http.get(segUrls[segUrls.length - 1], (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, cache: res.headers["x-proxy-cache"], buf: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
+      assert.equal(latestSeg.status, 200);
+      assert.equal(latestSeg.cache, "HIT", "latest live segment must be served from RAM cache");
+      assert.equal(latestSeg.buf.length, segPayload.length);
+
+      px.killActiveStreams();
+      assert.equal(px.cacheStats().items, 0, "killActiveStreams must flush live segment cache");
+    } finally {
+      srv.closeAllConnections && srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+      px.close();
+    }
+  });
+
+  it("anti-freeze streaming config is active across proxy.js, desktop-media.js, and app.js", () => {
+    const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
+    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 3"));
+    assert.ok(proxySrc.includes("stall mid-stream"), "proxy must abort stalled mid-stream transfers");
+    assert.ok(proxySrc.includes("maxSockets: 64"));
+
+    const mediaSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
+    assert.ok(mediaSrc.includes("progressive: true"));
+    assert.ok(mediaSrc.includes("liveSyncDurationCount: 3"));
+    assert.ok(mediaSrc.includes("liveMaxLatencyDurationCount: 10"));
+    assert.ok(mediaSrc.includes("maxLiveSyncPlaybackRate: 1.08"));
+    assert.ok(mediaSrc.includes("fragLoadingTimeOut: 9000"));
+
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.ok(appJs.includes("else if(t>Cs+.8)ms=0,Bs(e)"), "live watchdog must reset stall counter on healthy progress");
+    assert.ok(appJs.includes("}},e||12e3))}"), "live watchdog default interval should be 12s");
   });
 });

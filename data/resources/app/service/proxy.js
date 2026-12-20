@@ -16,19 +16,31 @@ var http = require("http"),
   port = 0,
   httpAgent = new http.Agent({
     keepAlive: !0,
-    maxSockets: 48,
-    maxFreeSockets: 16,
-    keepAliveMsecs: 20e3,
+    maxSockets: 64,
+    maxFreeSockets: 24,
+    keepAliveMsecs: 30e3,
+    scheduling: "fifo",
   }),
   httpsAgent = new https.Agent({
     keepAlive: !0,
-    maxSockets: 48,
-    maxFreeSockets: 16,
-    keepAliveMsecs: 20e3,
+    maxSockets: 64,
+    maxFreeSockets: 24,
+    keepAliveMsecs: 30e3,
+    scheduling: "fifo",
     rejectUnauthorized: !1,
   }),
   activeToken = null,
   activeUpstreams = [],
+  /* Caché en RAM + prefetch paralelo para segmentos HLS en vivo:
+     aprovecha el ancho de banda real descargando hasta 3 segmentos en paralelo
+     mientras se reproduce el actual, eliminando congelamientos por micro-cortes. */
+  LIVE_CACHE_MAX_ITEMS = 8,
+  LIVE_CACHE_MAX_BYTES = 24 * 1024 * 1024,
+  LIVE_CACHE_TTL_MS = 45000,
+  LIVE_PREFETCH_CONCURRENCY = 3,
+  liveSegCache = new Map(),
+  liveSegBytes = 0,
+  liveSegInflight = new Map(),
   TS_PACKET_BYTES = 188,
   HLS_SEGMENT_SECONDS = 10,
   /* Contadores de diagnóstico: permiten saber desde la app si los cortes son
@@ -63,10 +75,174 @@ function destroyConnection(e) {
     ((e.upstream = null), (e.res = null), (e.req = null));
   }
 }
+function clearLiveCache(onlyToken) {
+  for (var entry of liveSegCache.entries()) {
+    if (!onlyToken || entry[1].token === onlyToken) {
+      liveSegBytes -= entry[1].buf.length;
+      liveSegCache.delete(entry[0]);
+    }
+  }
+  if (liveSegBytes < 0) liveSegBytes = 0;
+  for (var inf of liveSegInflight.entries()) {
+    if (!onlyToken || inf[1].token === onlyToken) {
+      var st = inf[1];
+      liveSegInflight.delete(inf[0]);
+      if (st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
+      try { st.req && (st.req.destroy ? st.req.destroy() : st.req.abort()); } catch (_) {}
+      var ws = st.waiters || [];
+      st.waiters = [];
+      for (var i = 0; i < ws.length; i++) {
+        try { ws[i](null); } catch (_) {}
+      }
+    }
+  }
+}
+function storeLiveCache(key, tokenId, buf, contentType, statusCode) {
+  if (!buf || !buf.length || buf.length > 8 * 1024 * 1024) return;
+  if (liveSegCache.has(key)) {
+    liveSegBytes -= liveSegCache.get(key).buf.length;
+    liveSegCache.delete(key);
+  }
+  while (
+    liveSegCache.size >= LIVE_CACHE_MAX_ITEMS ||
+    (liveSegBytes + buf.length > LIVE_CACHE_MAX_BYTES && liveSegCache.size > 0)
+  ) {
+    var oldestKey = liveSegCache.keys().next().value;
+    var oldest = liveSegCache.get(oldestKey);
+    if (oldest) liveSegBytes -= oldest.buf.length;
+    liveSegCache.delete(oldestKey);
+  }
+  liveSegCache.set(key, {
+    token: tokenId,
+    buf: buf,
+    contentType: contentType || "video/mp2t",
+    statusCode: statusCode || 200,
+    at: Date.now()
+  });
+  liveSegBytes += buf.length;
+}
+function getFreshLiveCache(key) {
+  var hit = liveSegCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > LIVE_CACHE_TTL_MS) {
+    liveSegBytes -= hit.buf.length;
+    if (liveSegBytes < 0) liveSegBytes = 0;
+    liveSegCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt) {
+  if (activeToken && activeToken !== tokenId) return;
+  if (getFreshLiveCache(targetUrl) || liveSegInflight.has(targetUrl)) return;
+  var state = { token: tokenId, req: null, waiters: [], idleTimer: null };
+  liveSegInflight.set(targetUrl, state);
+
+  var finished = false;
+  var finalize = function (result, shouldRetry) {
+    if (finished) return;
+    finished = true;
+    if (state.idleTimer) { clearTimeout(state.idleTimer); state.idleTimer = null; }
+    var waiters = state.waiters || [];
+    state.waiters = [];
+    if (liveSegInflight.get(targetUrl) === state) liveSegInflight.delete(targetUrl);
+    if (!result && shouldRetry && (attempt || 0) < 1 && (!activeToken || activeToken === tokenId)) {
+      var retryState = fetchOnePrefetch(tokenId, targetUrl, tokenEntry, (attempt || 0) + 1);
+      if (retryState) {
+        for (var r = 0; r < waiters.length; r++) retryState.waiters.push(waiters[r]);
+        return;
+      }
+    }
+    if (result) {
+      storeLiveCache(targetUrl, tokenId, result.buf, result.contentType, result.statusCode);
+    }
+    for (var i = 0; i < waiters.length; i++) {
+      try { waiters[i](result); } catch (_) {}
+    }
+  };
+  var resetIdle = function () {
+    if (state.idleTimer) clearTimeout(state.idleTimer);
+    state.idleTimer = setTimeout(function () {
+      try { state.req && (state.req.destroy ? state.req.destroy() : state.req.abort()); } catch (_) {}
+      finalize(null, true);
+    }, 7000);
+    if (state.idleTimer.unref) state.idleTimer.unref();
+  };
+
+  var reqEntry = {
+    url: targetUrl,
+    headers: tokenEntry && (tokenEntry.primaryHeaders || tokenEntry.headers) || {},
+    resolvedIp: ""
+  };
+  resolveHostIp(reqEntry, function (ip) {
+    if (finished || (activeToken && activeToken !== tokenId)) return finalize(null, false);
+    var built = mediaRequest(reqEntry, "GET", {}, ip);
+    if ((attempt || 0) > 0) built.options.agent = !1;
+    resetIdle();
+    var req = (built.secure ? https : http).request(built.options, function (res) {
+      if (res.socket) try { res.socket.setNoDelay(!0); } catch (_) {}
+      var sc = res.statusCode || 0;
+      if ((sc === 301 || sc === 302 || sc === 303 || sc === 307 || sc === 308) && res.headers.location && (attempt || 0) < 2) {
+        var nextUrl = urlmod.resolve(targetUrl, String(res.headers.location));
+        res.resume();
+        if (state.idleTimer) { clearTimeout(state.idleTimer); state.idleTimer = null; }
+        var waiters = state.waiters || [];
+        state.waiters = [];
+        finished = true;
+        if (liveSegInflight.get(targetUrl) === state) liveSegInflight.delete(targetUrl);
+        for (var k = 0; k < waiters.length; k++) {
+          try { waiters[k](null); } catch (_) {}
+        }
+        return;
+      }
+      if (sc < 200 || sc >= 300) {
+        res.resume();
+        return finalize(null, sc >= 500 || sc === 408);
+      }
+      var chunks = [];
+      var total = 0;
+      res.on("data", function (c) {
+        resetIdle();
+        total += c.length;
+        if (total > 8 * 1024 * 1024) {
+          try { res.destroy(); } catch (_) {}
+          return finalize(null, false);
+        }
+        chunks.push(c);
+      });
+      res.on("error", function () { finalize(null, true); });
+      res.on("end", function () {
+        if (!total) return finalize(null, true);
+        var ct = String(res.headers["content-type"] || "video/mp2t").toLowerCase();
+        var outCt = ct.indexOf("mp4") >= 0 ? "video/mp4" : "video/mp2t";
+        finalize({ buf: Buffer.concat(chunks), contentType: outCt, statusCode: sc }, false);
+      });
+    });
+    state.req = req;
+    req.on("error", function () { finalize(null, true); });
+    req.on("socket", function (sock) { try { sock.setNoDelay(!0); } catch (_) {} });
+    req.end();
+  });
+  return state;
+}
+function prefetchLiveSegments(tokenId, segUrls, tokenEntry) {
+  if (!Array.isArray(segUrls) || !segUrls.length) return;
+  if (activeToken && activeToken !== tokenId) return;
+  var recent = segUrls.slice(-LIVE_PREFETCH_CONCURRENCY);
+  var queue = recent.filter(function (u) {
+    return /^https?:\/\//i.test(u) && !getFreshLiveCache(u) && !liveSegInflight.has(u);
+  });
+  var launched = 0;
+  for (var i = 0; i < queue.length && launched < LIVE_PREFETCH_CONCURRENCY; i++) {
+    fetchOnePrefetch(tokenId, queue[i], tokenEntry, 0);
+    launched++;
+  }
+}
 function killActiveStreams() {
   for (; activeUpstreams.length > 0;) {
     destroyConnection(activeUpstreams.shift());
   }
+  clearLiveCache();
 }
 function remember(e, t) {
   for (tokens[e] = t, order.push(e); order.length > MAX_TOKENS;) {
@@ -459,8 +635,12 @@ function forward(e, t, r, n) {
           try {
             t.socket.setNoDelay(!0);
           } catch (e) {}
-        var u = { upstream: null, res: t, req: e, up: null };
+        var u = { upstream: null, res: t, req: e, up: null, idleTimer: null };
+        var clearIdle = function () {
+          if (u.idleTimer) { clearTimeout(u.idleTimer); u.idleTimer = null; }
+        };
         var pDone = function () {
+          clearIdle();
           try { e.removeListener("aborted", p); } catch (_) {}
           try { t.removeListener("close", pClose); } catch (_) {}
           try { t.removeListener("finish", pDone); } catch (_) {}
@@ -489,6 +669,21 @@ function forward(e, t, r, n) {
             try {
               c.socket.setTimeout(0);
             } catch (e) {}
+          var isManifestLike = /mpegurl/i.test(String(o.headers["content-type"] || "")) || /\.m3u8(?:$|[?#])/i.test(String(r.url || ""));
+          var armDataIdle = function () {
+            if (!r.isLive) return;
+            clearIdle();
+            u.idleTimer = setTimeout(function () {
+              stats.timeouts++;
+              stats.lastError = "stall mid-stream";
+              try { o.destroy && o.destroy(); } catch (_) {}
+              try { c.destroy ? c.destroy() : c.abort(); } catch (_) {}
+              if (!t.headersSent && retryUpstream) return retryUpstream(new Error("stall mid-stream"));
+              try { if (!t.finished && !t.writableEnded) t.destroy(); } catch (_) {}
+              p();
+            }, isManifestLike ? 10000 : 8000);
+            if (u.idleTimer.unref) u.idleTimer.unref();
+          };
           /* Follow HTTP redirects (301/302/303/307/308) transparently so HLS manifests & segments resolve properly */
           var stCode = o.statusCode || 0;
           if (
@@ -574,23 +769,38 @@ function forward(e, t, r, n) {
             );
           if (l) {
             var h = [];
+            armDataIdle();
             return (
               o.on("data", function (e) {
+                armDataIdle();
                 h.push(e);
               }),
               o.on("error", function () {
                 p();
               }),
               void o.on("end", function () {
+                clearIdle();
+                var rawManifest = Buffer.concat(h).toString("utf8");
                 var isFirst = !r.manifestCount;
                 r.manifestCount = (r.manifestCount || 0) + 1;
                 var e = rewriteHlsManifest(
-                  Buffer.concat(h).toString("utf8"),
+                  rawManifest,
                   n,
                   r.url,
                   r.isLive && r.is247,
                   isFirst
                 );
+                if (r.isLive && rawManifest.indexOf("#EXTINF") >= 0 && rawManifest.indexOf("#EXT-X-STREAM-INF") < 0) {
+                  var rawLines = rawManifest.replace(/^\uFEFF/, "").split(/\r?\n/);
+                  var segUrls = [];
+                  for (var si = 0; si < rawLines.length; si++) {
+                    var sl = rawLines[si].trim();
+                    if (sl && sl.charAt(0) !== "#") {
+                      segUrls.push(urlmod.resolve(r.url, sl));
+                    }
+                  }
+                  if (segUrls.length) prefetchLiveSegments(n, segUrls, r);
+                }
                 (delete d["Content-Length"],
                   delete d["Content-Range"],
                   (d["Content-Length"] = Buffer.byteLength(e)));
@@ -602,6 +812,9 @@ function forward(e, t, r, n) {
               })
             );
           }
+          armDataIdle();
+          o.on("data", function () { armDataIdle(); });
+          o.on("end", function () { clearIdle(); });
           (t.writeHead(o.statusCode || 200, d),
             o.on("error", function () {
               p();
@@ -750,6 +963,7 @@ function forward(e, t, r, n) {
           c.end());
       }
       function p() {
+        clearIdle();
         try { e.removeListener("aborted", p); } catch (_) {}
         try { t.removeListener("close", pClose); } catch (_) {}
         try { t.removeListener("finish", pDone); } catch (_) {}
@@ -836,6 +1050,54 @@ function handler(e, t) {
       );
     var childHost = urlmod.parse(a).hostname,
       pinnedIp = "";
+    if (s.isLive && "GET" === e.method && !e.headers.range) {
+      var cachedSeg = getFreshLiveCache(a);
+      if (cachedSeg) {
+        if (t.socket) try { t.socket.setNoDelay(!0); } catch (_) {}
+        t.writeHead(cachedSeg.statusCode || 200, {
+          "Content-Type": cachedSeg.contentType || "video/mp2t",
+          "Content-Length": cachedSeg.buf.length,
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "private, max-age=120",
+          "X-Proxy-Cache": "HIT",
+          Connection: /close/i.test(String(e.headers.connection || "")) ? "close" : "keep-alive"
+        });
+        t.end(cachedSeg.buf);
+        return;
+      }
+      var inflightSeg = liveSegInflight.get(a);
+      if (inflightSeg && inflightSeg.token === o[1]) {
+        inflightSeg.waiters.push(function (resObj) {
+          if (t.finished || t.writableEnded) return;
+          if (resObj && resObj.buf) {
+            if (t.socket) try { t.socket.setNoDelay(!0); } catch (_) {}
+            t.writeHead(resObj.statusCode || 200, {
+              "Content-Type": resObj.contentType || "video/mp2t",
+              "Content-Length": resObj.buf.length,
+              "Access-Control-Allow-Origin": "*",
+              "Cache-Control": "private, max-age=120",
+              "X-Proxy-Cache": "COALESCE",
+              Connection: /close/i.test(String(e.headers.connection || "")) ? "close" : "keep-alive"
+            });
+            t.end(resObj.buf);
+            return;
+          }
+          forward(e, t, {
+            url: a,
+            headers: s.headers,
+            duration: 0,
+            resolvedIp: "",
+            backupUrls: s.backupUrls,
+            backupIndex: s.backupIndex,
+            cdnRing: s.cdnRing,
+            cdnIndex: s.cdnIndex,
+            primaryHeaders: s.primaryHeaders,
+            isLive: s.isLive
+          }, o[1]);
+        });
+        return;
+      }
+    }
     s.childIps || (s.childIps = {});
     if (s.childIps[childHost]) {
       pinnedIp = s.childIps[childHost];
@@ -914,6 +1176,13 @@ module.exports = {
     return port;
   },
   killActiveStreams: killActiveStreams,
+  cacheStats: function () {
+    return {
+      items: liveSegCache.size,
+      bytes: liveSegBytes,
+      inflight: liveSegInflight.size
+    };
+  },
   close: function (callback) {
     killActiveStreams();
     try { httpAgent && httpAgent.destroy && httpAgent.destroy(); } catch (e) {}
