@@ -28,7 +28,7 @@ const SPORT_CATALOG = [
 ];
 
 const MAGIS_SPORTS_CATS = [
-  { id: "76206", group: "Deportes" },
+  { id: "76206", group: "Deportes", core: true },
   { id: "76200", group: "Eventos PPV" },
   { id: "76184", group: "NBA Pass" },
   { id: "76186", group: "NFL Pass" },
@@ -41,11 +41,15 @@ const DEAD_HOST_RE = /(?:108\.175\.13\.7|status-video\/expired|joy\.nx-pc\.edge-
 
 const SPORTS_CACHE_TTL_MS = 90 * 1000;
 const _eventsCache = new Map();
+const _eventsPromises = new Map();
 let _backupChannelsCache = null;
 let _verifiedDirectCache = null;
 let _verifiedDirectAt = 0;
+let _verifyPromise = null;
+let _channelsPromise = null;
 let _mergedChannelsCache = null;
 let _mergedChannelsAt = 0;
+let _lastMagisChannels = [];
 const DIRECT_VERIFY_TTL_MS = 15 * 60 * 1000;
 
 const MAJOR_SPORTS_RE = /espn|fox\s*sports|fox\s*deportes|tyc|tnt\s*sports|dsports|directv|deportv|tudn|win\s*sports|dazn|gol\s*tv|goltv|bein|claro\s*sports|movistar\s*deport|sky\s*sports|nba|nfl|mlb|nhl|ufc|tennis|eurosport|deport/i;
@@ -317,7 +321,7 @@ function fetchMagisCategory(cat) {
       settled = true;
       resolve(Array.isArray(list) ? list : []);
     };
-    const timer = setTimeout(() => finish([]), 5000);
+    const timer = setTimeout(() => finish([]), 8000);
     if (timer.unref) timer.unref();
     try {
       magis.getLiveChannels(cat.id, 1, 200, (err, list) => {
@@ -343,14 +347,56 @@ function fetchMagisCategory(cat) {
   });
 }
 
+let _extraMagisPromise = null;
+function loadExtraMagisSportsInBg(coreChs) {
+  if (_extraMagisPromise) return _extraMagisPromise;
+  const extras = MAGIS_SPORTS_CATS.filter(c => !c.core);
+  if (!extras.length) return Promise.resolve(coreChs);
+  _extraMagisPromise = Promise.all(extras.map(fetchMagisCategory))
+    .then(buckets => {
+      const combined = (coreChs || []).slice();
+      for (const b of buckets) combined.push(...b);
+      if (combined.length >= (_lastMagisChannels.length || 0)) {
+        _lastMagisChannels = combined;
+      }
+      const directBase = (_verifiedDirectCache && _verifiedDirectCache.length)
+        ? _verifiedDirectCache
+        : ((_mergedChannelsCache || []).filter(c => c && c.source !== "magis"));
+      if (combined.length) {
+        _mergedChannelsCache = mergeChannelLists(combined, directBase);
+        _mergedChannelsAt = Date.now();
+      }
+      return combined;
+    })
+    .catch(() => coreChs)
+    .finally(() => { _extraMagisPromise = null; });
+  return _extraMagisPromise;
+}
+
 function loadMagisSportsChannels() {
   if (!magis || typeof magis.getLiveChannels !== "function") {
     return Promise.resolve([]);
   }
-  return Promise.all(MAGIS_SPORTS_CATS.map(fetchMagisCategory)).then(buckets => {
-    const out = [];
-    for (const b of buckets) out.push(...b);
-    return out;
+  const coreCats = MAGIS_SPORTS_CATS.filter(c => c.core);
+  const targetCats = coreCats.length ? coreCats : MAGIS_SPORTS_CATS;
+  return Promise.all(targetCats.map(fetchMagisCategory)).then(buckets => {
+    const coreOut = [];
+    for (const b of buckets) coreOut.push(...b);
+    if (coreOut.length && coreCats.length) {
+      // Enriquecer en segundo plano con PPV, NBA/NFL/MLB Pass y regionales sin bloquear la carga
+      loadExtraMagisSportsInBg(coreOut);
+      return coreOut;
+    }
+    // Si la categoría core no respondió, intentar el resto directamente
+    if (!coreOut.length && coreCats.length) {
+      const extras = MAGIS_SPORTS_CATS.filter(c => !c.core);
+      return Promise.all(extras.map(fetchMagisCategory)).then(rest => {
+        const out = [];
+        for (const b of rest) out.push(...b);
+        return out;
+      });
+    }
+    return coreOut;
   });
 }
 
@@ -485,29 +531,10 @@ async function verifyDirectChannels(candidates, forceRefresh) {
   return alive;
 }
 
-async function getAllMergedSportsChannels(forceRefresh, skipVerify) {
-  const now = Date.now();
-  if (!forceRefresh && !skipVerify && _mergedChannelsCache && (now - _mergedChannelsAt) < 5 * 60 * 1000) {
-    return _mergedChannelsCache;
-  }
-  const [magisChs, arChs] = await Promise.all([
-    loadMagisSportsChannels(),
-    loadArgentinaSportsChannels()
-  ]);
-  const backup = loadBackupSportsChannels();
-  let directChs;
-  if (skipVerify) {
-    directChs = arChs.concat(backup);
-  } else {
-    directChs = await verifyDirectChannels(arChs.concat(backup), forceRefresh);
-    if (!directChs.length && arChs.length) {
-      // Offline fallback: keep non-blacklisted Argentina channels so list never collapses offline
-      directChs = arChs;
-    }
-  }
+function mergeChannelLists(magisChs, directChs) {
   const seen = new Set();
   const merged = [];
-  for (const ch of magisChs.concat(directChs)) {
+  for (const ch of (magisChs || []).concat(directChs || [])) {
     if (!ch) continue;
     const key = ch.source === "magis"
       ? ("m:" + String(ch.channelCode || "").trim())
@@ -517,12 +544,83 @@ async function getAllMergedSportsChannels(forceRefresh, skipVerify) {
     merged.push(ch);
   }
   merged.sort((a, b) => scoreChannel(b) - scoreChannel(a) || a.name.localeCompare(b.name));
-  // Only cache permanently if Magis loaded or verified direct streams exist; otherwise retry sooner
-  if (!skipVerify) {
-    _mergedChannelsCache = merged;
-    _mergedChannelsAt = (magisChs.length > 0 || directChs.length > 0) ? now : (now - 4 * 60 * 1000);
-  }
   return merged;
+}
+
+function triggerBackgroundVerify(candidates, forceRefresh) {
+  if (_verifyPromise) return _verifyPromise;
+  const now = Date.now();
+  if (!forceRefresh && _verifiedDirectCache && (now - _verifiedDirectAt) < DIRECT_VERIFY_TTL_MS) {
+    return Promise.resolve(_verifiedDirectCache);
+  }
+  _verifyPromise = verifyDirectChannels(candidates, forceRefresh)
+    .then(alive => {
+      if (alive && alive.length) {
+        const magisBase = _lastMagisChannels.length
+          ? _lastMagisChannels
+          : ((_mergedChannelsCache || []).filter(c => c && c.source === "magis"));
+        _mergedChannelsCache = mergeChannelLists(magisBase, alive);
+        _mergedChannelsAt = Date.now();
+      }
+      return alive;
+    })
+    .catch(() => [])
+    .finally(() => { _verifyPromise = null; });
+  return _verifyPromise;
+}
+
+async function getAllMergedSportsChannels(forceRefresh, skipVerify) {
+  const now = Date.now();
+  if (!skipVerify && !forceRefresh && _mergedChannelsCache) {
+    if ((now - _mergedChannelsAt) >= 5 * 60 * 1000 && !_channelsPromise) {
+      // Stale-while-revalidate: devolver caché al instante y refrescar en segundo plano
+      getAllMergedSportsChannels(true, false).catch(() => {});
+    }
+    return _mergedChannelsCache;
+  }
+  if (!skipVerify && _channelsPromise) return _channelsPromise;
+
+  const runner = (async () => {
+    const arPromise = Promise.race([
+      loadArgentinaSportsChannels(),
+      new Promise(resolve => {
+        const t = setTimeout(() => resolve([]), 1500);
+        if (t.unref) t.unref();
+      })
+    ]);
+    const [magisChs, arChs] = await Promise.all([
+      loadMagisSportsChannels(),
+      arPromise
+    ]);
+    const effectiveMagis = magisChs.length ? magisChs : _lastMagisChannels;
+    if (magisChs.length && magisChs.length >= (_lastMagisChannels.length || 0)) {
+      _lastMagisChannels = magisChs;
+    }
+    const backup = loadBackupSportsChannels();
+    let directChs;
+    if (skipVerify) {
+      directChs = arChs.concat(backup);
+    } else if (_verifiedDirectCache && _verifiedDirectCache.length && !forceRefresh) {
+      directChs = _verifiedDirectCache;
+    } else {
+      // No bloquear la carga esperando probes IPTV: devolver Magis HD + directos LatAm al instante
+      // y verificar los canales IPTV en segundo plano.
+      directChs = arChs;
+      triggerBackgroundVerify(arChs.concat(backup), forceRefresh);
+    }
+    const merged = mergeChannelLists(effectiveMagis, directChs);
+    if (!skipVerify) {
+      _mergedChannelsCache = merged;
+      _mergedChannelsAt = magisChs.length > 0 ? Date.now() : (Date.now() - 4 * 60 * 1000);
+    }
+    return merged;
+  })();
+
+  if (!skipVerify) {
+    _channelsPromise = runner.finally(() => { _channelsPromise = null; });
+    return _channelsPromise;
+  }
+  return runner;
 }
 
 async function getSportsChannels(opts) {
@@ -589,21 +687,42 @@ function matchChannelsForEvent(event, channels) {
   return matched;
 }
 
+function refreshSportEventsBg(sportMeta) {
+  if (_eventsPromises.has(sportMeta.id)) return _eventsPromises.get(sportMeta.id);
+  const url = "https://site.web.api.espn.com/apis/site/v2/sports/" + sportMeta.path + "/scoreboard";
+  const p = fetchJson(url, 7000)
+    .then(json => {
+      const events = normalizeEspnPayload(sportMeta, json);
+      _eventsCache.set(sportMeta.id, { at: Date.now(), events });
+      return events;
+    })
+    .catch(() => {
+      const prev = _eventsCache.get(sportMeta.id);
+      return prev ? prev.events : [];
+    })
+    .finally(() => { _eventsPromises.delete(sportMeta.id); });
+  _eventsPromises.set(sportMeta.id, p);
+  return p;
+}
+
 async function fetchSportEvents(sportMeta, forceRefresh) {
   const now = Date.now();
   const cached = _eventsCache.get(sportMeta.id);
-  if (!forceRefresh && cached && (now - cached.at) < SPORTS_CACHE_TTL_MS) {
+  if (!forceRefresh && cached) {
+    if ((now - cached.at) >= SPORTS_CACHE_TTL_MS) {
+      // Stale-while-revalidate: responder al instante con lo último en caché
+      refreshSportEventsBg(sportMeta);
+    }
     return cached.events;
   }
-  const url = "https://site.web.api.espn.com/apis/site/v2/sports/" + sportMeta.path + "/scoreboard";
+  return refreshSportEventsBg(sportMeta);
+}
+
+function warmCache() {
   try {
-    const json = await fetchJson(url, 7000);
-    const events = normalizeEspnPayload(sportMeta, json);
-    _eventsCache.set(sportMeta.id, { at: now, events });
-    return events;
-  } catch (_) {
-    return cached ? cached.events : [];
-  }
+    getAllMergedSportsChannels(false, false).catch(() => {});
+    getSportsEvents({ sport: "all" }).catch(() => {});
+  } catch (_) {}
 }
 
 async function getSportsEvents(opts) {
@@ -663,5 +782,6 @@ module.exports = {
   verifyDirectChannels,
   matchChannelsForEvent,
   getSportsChannels,
-  getSportsEvents
+  getSportsEvents,
+  warmCache
 };

@@ -34,10 +34,10 @@ var http = require("http"),
   /* Caché en RAM + prefetch paralelo para segmentos HLS en vivo:
      aprovecha el ancho de banda real descargando hasta 3 segmentos en paralelo
      mientras se reproduce el actual, eliminando congelamientos por micro-cortes. */
-  LIVE_CACHE_MAX_ITEMS = 8,
-  LIVE_CACHE_MAX_BYTES = 24 * 1024 * 1024,
+  LIVE_CACHE_MAX_ITEMS = 12,
+  LIVE_CACHE_MAX_BYTES = 32 * 1024 * 1024,
   LIVE_CACHE_TTL_MS = 45000,
-  LIVE_PREFETCH_CONCURRENCY = 3,
+  LIVE_PREFETCH_CONCURRENCY = 4,
   liveSegCache = new Map(),
   liveSegBytes = 0,
   liveSegInflight = new Map(),

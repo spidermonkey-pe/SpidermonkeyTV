@@ -125,7 +125,12 @@ button,
   top: 23px !important;
 }
 .home-port-credit,
-.player-mode-hint {
+.player-mode-hint,
+#vod-mode-badge,
+.vod-mode-badge,
+#psv-btn-p1,
+#psv-btn-p2,
+.psv-mode-help {
   display: none !important;
 }
 .desktop-screen-back-button {

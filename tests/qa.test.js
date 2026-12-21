@@ -1,4 +1,5 @@
 "use strict";
+process.env.XUPER_SKIP_WARM = "1";
 
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -1149,7 +1150,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.1");
+    assert.equal(pkg.pcVersion, "3.1.2");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1157,7 +1158,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.1");
+    assert.equal(res.currentVersion, "3.1.2");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -1362,7 +1363,7 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
 
     const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
     assert.ok(relaySrc.includes("+fastseek"), "ffmpeg-relay should enable +fastseek");
-    assert.ok(relaySrc.includes('"200000"'), "ffmpeg-relay should use 200ms frag_duration");
+    assert.ok(relaySrc.includes('"120000"'), "ffmpeg-relay should use 120ms frag_duration");
   });
 
   it("DEPORTIVOS tab & playLiveChannel are wired cleanly in app.js and desktop-controls.js", () => {
@@ -1526,9 +1527,13 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
 
   it("anti-freeze streaming config is active across proxy.js, desktop-media.js, and app.js", () => {
     const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
-    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 3"));
+    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 4"));
     assert.ok(proxySrc.includes("stall mid-stream"), "proxy must abort stalled mid-stream transfers");
     assert.ok(proxySrc.includes("maxSockets: 64"));
+
+    const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
+    assert.ok(relaySrc.includes('"-seekable","1","-multiple_requests","1"'), "ffmpeg-relay must reuse keep-alive sockets on seeks");
+    assert.ok(relaySrc.includes('"120000"'), "ffmpeg-relay should use 120ms frag_duration");
 
     const mediaSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
     assert.ok(mediaSrc.includes("progressive: true"));
@@ -1540,5 +1545,40 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.ok(appJs.includes("else if(t>Cs+.8)ms=0,Bs(e)"), "live watchdog must reset stall counter on healthy progress");
     assert.ok(appJs.includes("}},e||12e3))}"), "live watchdog default interval should be 12s");
+    assert.ok(appJs.includes('e.classList.remove("is-on"),e.textContent=""'), "Vs() must hide Modo Fluido badge");
+
+    const patchCss = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
+    assert.ok(patchCss.includes("#vod-mode-badge") && patchCss.includes(".psv-mode-help"), "CSS must hide Modo Fluido badge/controls");
+
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    assert.ok(ctrlSrc.includes("sm_prefer_h264"), "auto HEVC detection should persist preference");
+    assert.ok(ctrlSrc.includes("if (!isSeekableVod())"), "live mode should support instant pause/play");
+  });
+
+  it("Deportivos cached reload is instant (<100ms) and Magis movies + series episodes resolve & stream", async () => {
+    const sports = require(path.join(SERVICE_DIR, "sports.js"));
+    assert.equal(typeof sports.warmCache, "function");
+    await sports.getSportsChannels({ limit: 200, forceRefresh: false });
+    const t0 = Date.now();
+    const cached = await sports.getSportsChannels({ limit: 200, forceRefresh: false });
+    const elapsed = Date.now() - t0;
+    assert.ok(cached.channels.length >= 100, "cached sports channels should contain >=100 items");
+    assert.ok(elapsed < 100, `warm sportsChannels took ${elapsed}ms (expected <100ms)`);
+
+    const magis = require(path.join(SERVICE_DIR, "magis.js"));
+    const movHome = await new Promise((res) => magis.home("movies", 1, (e, d) => res(e ? null : d)));
+    const mov = movHome && movHome.items && movHome.items[0];
+    assert.ok(mov && mov.id, "Magis movies catalog must return items");
+    const movRes = await new Promise((res) => magis.resolve(mov.id, null, { quality: "1080", title: mov.title }, (e, d) => res(e ? null : d)));
+    assert.ok(movRes && /^https?:\/\//i.test(movRes.url || ""), "Magis movie must resolve to playable HTTP(S) URL");
+
+    const serHome = await new Promise((res) => magis.home("series", 1, (e, d) => res(e ? null : d)));
+    const ser = serHome && serHome.items && serHome.items[0];
+    assert.ok(ser && ser.id, "Magis series catalog must return items");
+    const serDet = await new Promise((res) => magis.detail(ser.id, (e, d) => res(e ? null : d)));
+    const ep = serDet && ((serDet.episodes && serDet.episodes[0]) || (serDet.seasons && serDet.seasons[0] && serDet.seasons[0].episodes && serDet.seasons[0].episodes[0]));
+    assert.ok(ep && ep.id, "Magis series detail must expose episodes");
+    const epRes = await new Promise((res) => magis.resolve(ep.id, ser.id, { quality: "1080", title: ser.title, episodeNumber: ep.number || 1 }, (e, d) => res(e ? null : d)));
+    assert.ok(epRes && /^https?:\/\//i.test(epRes.url || ""), "Magis series episode must resolve to playable HTTP(S) URL");
   });
 });

@@ -25,6 +25,20 @@
   var api = window.xuperDesktopInfo || null;
   var returnToSportsOnExit = false;
   window.__xuperSetReturnToSports = function (v) { returnToSportsOnExit = !!v; };
+  /* Detección automática de soporte HEVC/H.265 en esta PC: evita esperar 4.5s de pantalla negra
+     cuando el perfil gráfico no decodifica H.265 nativamente y arranca directo en H.264. */
+  try {
+    var savedPreferH264 = localStorage.getItem("sm_prefer_h264") === "1";
+    var nativeHevcOk = true;
+    if (typeof MediaSource !== "undefined" && typeof MediaSource.isTypeSupported === "function") {
+      nativeHevcOk = MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+                     MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"');
+    }
+    if (savedPreferH264 || !nativeHevcOk) {
+      window.__xtAutoPreferH264 = true;
+      window.__xtFixVideoActive = true;
+    }
+  } catch (_) {}
   var overlay = document.getElementById("desktop-cast-overlay");
   var openButton = document.getElementById("desktop-cast-open");
   var closeButton = document.getElementById("desktop-cast-close");
@@ -352,6 +366,7 @@
       var hasFrame = v.readyState >= 2 && Number(v.videoWidth || 0) > 0;
       if (!hasFrame) {
         autoCodecTriedUrl = baseKey;
+        try { localStorage.setItem("sm_prefer_h264", "1"); } catch (_) {}
         switchVideoCodec(true, true);
       }
     }, hasStartOffset ? 7500 : 4500);
@@ -894,7 +909,7 @@
         if (finalTarget !== null) {
           commitSeekRatio(finalTarget / dur, lastClientX);
         }
-      }, 120);
+      }, 80);
     }
 
     function updateBarState() {
@@ -1180,6 +1195,17 @@
     });
     function toggleVodPlayPause() {
       var wasPaused = video.paused;
+      if (!isSeekableVod()) {
+        if (wasPaused) {
+          var lp = video.play();
+          if (lp && lp.catch) lp.catch(function () {});
+        } else {
+          try { video.pause(); } catch (_) {}
+        }
+        updateBarState();
+        showBar();
+        return;
+      }
       if (customPlayerActive) {
         if (wasPaused) {
           if (isRelayVod() && (video.ended || video.error)) {
@@ -1193,6 +1219,9 @@
         } else {
           video.pause();
         }
+      } else if (!isRelayVod() && wasPaused && video.readyState >= 2 && !video.ended && !video.error) {
+        var fastP = video.play();
+        if (fastP && fastP.catch) fastP.catch(function () {});
       } else if (window.__xuper && typeof window.__xuper.togglePlayPause === "function") {
         window.__xuper.togglePlayPause();
       } else {
@@ -1261,10 +1290,8 @@
       if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; return; }
       clickTimer = setTimeout(function () {
         clickTimer = null;
-        if (isSeekableVod()) {
-          toggleVodPlayPause();
-        }
-      }, 140);
+        toggleVodPlayPause();
+      }, 110);
     });
     video.addEventListener("dblclick", function (ev) {
       if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
@@ -2256,6 +2283,7 @@
           card.addEventListener("click", function (ev) {
             ev.stopPropagation();
             api.setVideoProfile({ profile: p.id }).then(function (res) {
+              try { localStorage.removeItem("sm_prefer_h264"); } catch (_) {}
               document.body.classList.toggle("perf-low-end", p.id === "low_end");
               renderState(res);
               if (res && res.needsRestart) {

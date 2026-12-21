@@ -1,0 +1,60 @@
+#EXTM3U
+# Noticias
+#EXTINF:-1 tvg-id="AmericaTV.ar@SD" tvg-logo="https://upload.wikimedia.org/wikipedia/commons/thumb/c/c8/Am%C3%A9rica_TV_%28Nuevo_logo_Junio_2020%29.png/500px-Am%C3%A9rica_TV_%28Nuevo_logo_Junio_2020%29.png" group-title="Noticias",America TV
+#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, como Gecko) Chrome/112.0.0.0 Mobile Safari/537.36
+https://prepublish.f.qaotic.net/a07/americahls-100056/playlist_720p.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="Telefe" tvg-logo="http://108.175.13.7/logo/54a194c0aae0ddb75479b8fa.png" group-title="Noticias",Telefe
+http://108.175.13.7/live/2ab57901-a816-40eb-9351-df6dbb3a33eb/ccde72482689d465/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="El Trece" tvg-logo="http://108.175.13.7/logo/d497063e7ab3e294e52d4130.png" group-title="Noticias",El Trece
+http://108.175.13.7/live/2ab57901-a816-40eb-9351-df6dbb3a33eb/c41befc99769c7cf/index.m3u8
+#EXTINF:-1 tvg-id="ElTrece.ar@SD" tvg-name="El Trece" tvg-logo="https://i.imgur.com/TrgBAdA.png" group-title="Noticias",El Trece (Opción 2)
+https://livetrx01.vodgc.net/eltrecetv/index.m3u8
+#EXTINF:-1 tvg-id="TN A" tvg-logo="https://i.postimg.cc/XvnBmg9w/tn.png" group-title="Noticias",TN HD
+https://dai.google.com/linear/hls/event/5OEEtA9FR-yrvhNE5K8PQQ/master.m3u8
+#EXTINF:-1 tvg-id="Canal9Link.ar@SD" tvg-logo="https://audios.radiosnet.com.ar/imgwikidat/img_cuerpo/canal+9+buenos+aires9.jpg" group-title="Noticias",Canal 9
+https://617c5175c970b.streamlock.net:4444/9linklivert/smil:9linkmultibr.smil/playlist.m3u8
+#EXTINF:-1 tvg-id="247CanaldeNoticias.ar@SD" tvg-logo="https://i.imgur.com/4hDCB1M.png" group-title="Noticias",24/7 Noticias
+https://panel.host-live.com:19360/cn247tv/cn247tv.m3u8
+#EXTINF:-1 tvg-id="GarageTV" tvg-name="Garage TV" tvg-logo="https://cdn.m3u.cl/logo/282_Garage_TV.png" group-title="Noticias",Garage TV
+https://stream1.sersat.com/hls/garagetv.m3u8
+
+
+# Deportes
+#EXTINF:-1 tvg-id="" tvg-name="Fox Sports" tvg-logo="http://108.175.13.7/logo/4e936ad790e5fe70e7e78391.png" group-title="Deportes",Fox Sports
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/b1cae71319c27b8b/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="Fox Sports 2" tvg-logo="http://108.175.13.7/logo/41caeeca134bd81cbdc49820.png" group-title="Deportes",Fox Sports 2
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/337e6457183cd51c/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="Fox Sports 3" tvg-logo="http://108.175.13.7/logo/4f9502ae210a65621f9f28cc.png" group-title="Deportes",Fox Sports 3
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/1eea42910cf56d28/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="TyC Sports" tvg-logo="http://108.175.13.7/logo/5e0220b80f00a8ad4fa27791.png" group-title="Deportes",TyC Sports
+http://108.175.13.7/live/2ab57901-a816-40eb-9351-df6dbb3a33eb/d3a1fbf796c305e8/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="TyC Sports" tvg-logo="http://108.175.13.7/logo/5e0220b80f00a8ad4fa27791.png" group-title="Deportes",TyC Sports (Opción 2)
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/d3a1fbf796c305e8/index.m3u8
+#EXTINF:0 tvg-id="TNT SPORTS PREMIUM.ar" tvg-name="TNT SPORTS PREMIUM" tvg-logo="https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhFGKqUAU9_m8xAypVgs44ZuoQCaMoaXAMvLHC0YRY_bD6LLYCTFXLw18eYTN1zV2TkR1P3E4mIPlyYus7nOEkk0ws29Gc2uyQj-X_0-qvWsxa5NAGE7lnCsJMThrgOoBdE930AxpzpXQyHfkr2M3oBvFUvKXvTt-Yo-5uBmbHUTzwKntbgwJhcTrF0nEs/s200/472970723_600071056130905_7686830705336578560_n.png" group-title="Deportes",TNT Sports Premium
+#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36
+https://joy.nx-pc.edge-apps.net/hls/hg35c-k15n6-nn351-lje0m.m3u8
+#EXTINF:-1 tvg-logo="https://dl.dropbox.com/scl/fi/94eeopucgsq13w2dj777o/fifa-world-cup-2026-white.10e0b37b.png?rlkey=ivjbmcqfm74k0mwauquz9l650&st=awqw007k&dl=0" group-title="Deportes",Dsports
+https://bufaloweb.com/bufalo9/tracks-v3a1/mono.ts.m3u8
+#EXTINF:-1 tvg-logo="https://assets.football-logos.cc/logos/tournaments/1500x1500/fifa-world-cup-2026--white.10e0b37b.png" group-title="Deportes",Dsports 1
+https://s2.bufaloweb.com/bufalo9/index.m3u8
+#EXTINF:-1 tvg-logo="https://assets.football-logos.cc/logos/tournaments/1500x1500/fifa-world-cup-2026--white.10e0b37b.png" group-title="Deportes",Dsports 2
+https://s2.bufaloweb.com/bufalo10/index.m3u8
+#EXTINF:-1 tvg-logo="https://assets.football-logos.cc/logos/tournaments/1500x1500/fifa-world-cup-2026--white.10e0b37b.png" group-title="Deportes",Dsports +
+https://s2.bufaloweb.com/bufalo11/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN Premium Argentina" tvg-logo="http://108.175.13.7/logo/594b46397b9c76692680f39c.png" group-title="Deportes",ESPN Premium Argentina
+http://108.175.13.7/live/2ab57901-a816-40eb-9351-df6dbb3a33eb/5abefe66e80584e3/index.m3u8
+#EXTINF:0 tvg-id="ESPN PREMIUM.ar" tvg-name="ESPN PREMIUM" tvg-logo="https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEifAvhv6KpqU-k2oz-q8WYx-4xxhQ-VFb-6v6uE5w9e9xGiLTVqfnvuj_VLFJfhnQU3G6oZrGNupI5rv9WRM-_GSsZpi9zdqIpT2ZHMx0BOP7lev64k0FSzLWOGV1mHY1VmsOXENBihGDWlbO6Jy52LfGALpDEDiLU0NhPZziVvowWf0RvIX0xluoF_M-k/s200/789-removebg-preview.png" group-title="Deportes",ESPN Premium AR (Opción 2)
+#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36
+https://joy.nx-pc.edge-apps.net/hls/56cl9-6dffj-hb9op-hik52.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN 2" tvg-logo="http://108.175.13.7/logo/b8493953b772336ca314e8a1.png" group-title="Deportes",ESPN 2
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/d17a5dbbec8eef17/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN 3" tvg-logo="http://108.175.13.7/logo/461993e947d41352e1bd59e6.png" group-title="Deportes",ESPN 3
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/cf712563ef462594/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN 4" tvg-logo="http://108.175.13.7/logo/aedf5c1eb4b3e27316440095.png" group-title="Deportes",ESPN 4
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/48cd58307bc773ed/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN 5" tvg-logo="http://108.175.13.7/logo/d8396f1020e4fa8520a2de9c.png" group-title="Deportes",ESPN 5
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/9b869eabe561246d/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN 6" tvg-logo="http://108.175.13.7/logo/1898d494a53b959bb70ac545.png" group-title="Deportes",ESPN 6
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/a9b25ea29512d42c/index.m3u8
+#EXTINF:-1 tvg-id="" tvg-name="ESPN 7" tvg-logo="http://108.175.13.7/logo/af83a6ac17b2968d8c626325.png" group-title="Deportes",ESPN 7
+http://108.175.13.7/live/c71cbb32-44a4-40eb-a402-0a6c9b1a4cb2/b14757a936bc2347/index.m3u8
