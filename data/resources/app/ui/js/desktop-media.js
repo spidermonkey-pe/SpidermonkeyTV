@@ -95,16 +95,16 @@
         progressive: true,
         lowLatencyMode: false,
         capLevelToPlayerSize: false,
-        abrEwmaDefaultEstimate: 12000000,
+        abrEwmaDefaultEstimate: 25000000,
         startFragPrefetch: true,
         startLevel: -1,
-        liveSyncDurationCount: 3,
-        liveMaxLatencyDurationCount: 7,
-        maxLiveSyncPlaybackRate: 1.06,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 15,
-        frontBufferFlushThreshold: 60,
+        liveSyncDurationCount: 4,
+        liveMaxLatencyDurationCount: 10,
+        maxLiveSyncPlaybackRate: 1.05,
+        maxBufferLength: 60,
+        maxMaxBufferLength: 120,
+        backBufferLength: 20,
+        frontBufferFlushThreshold: 120,
         maxBufferHole: 2.5,
         nudgeOffset: 0.2,
         nudgeMaxRetry: 16,
@@ -118,9 +118,9 @@
         levelLoadingMaxRetry: 8,
         levelLoadingRetryDelay: 400,
         fragLoadingTimeOut: 8000,
-        fragLoadingMaxRetry: 8,
-        fragLoadingRetryDelay: 350,
-        fragLoadingMaxRetryTimeout: 2500
+        fragLoadingMaxRetry: 10,
+        fragLoadingRetryDelay: 300,
+        fragLoadingMaxRetryTimeout: 2000
       });
       var netRetries = 0;
       var mediaRetries = 0;

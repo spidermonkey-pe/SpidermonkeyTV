@@ -16,31 +16,37 @@ var http = require("http"),
   port = 0,
   httpAgent = new http.Agent({
     keepAlive: !0,
-    maxSockets: 64,
-    maxFreeSockets: 24,
-    keepAliveMsecs: 30e3,
+    maxSockets: 96,
+    maxFreeSockets: 32,
+    keepAliveMsecs: 45e3,
     scheduling: "fifo",
   }),
   httpsAgent = new https.Agent({
     keepAlive: !0,
-    maxSockets: 64,
-    maxFreeSockets: 24,
-    keepAliveMsecs: 30e3,
+    maxSockets: 96,
+    maxFreeSockets: 32,
+    keepAliveMsecs: 45e3,
     scheduling: "fifo",
     rejectUnauthorized: !1,
   }),
   activeToken = null,
   activeUpstreams = [],
-  /* Caché en RAM + prefetch paralelo para segmentos HLS en vivo:
-     aprovecha el ancho de banda real descargando hasta 3 segmentos en paralelo
-     mientras se reproduce el actual, eliminando congelamientos por micro-cortes. */
-  LIVE_CACHE_MAX_ITEMS = 12,
-  LIVE_CACHE_MAX_BYTES = 32 * 1024 * 1024,
-  LIVE_CACHE_TTL_MS = 45000,
-  LIVE_PREFETCH_CONCURRENCY = 2,
+  /* Caché turbo en RAM (64 MB) + prefetch continuo (3 workers, ventana 6 segmentos)
+     + poller proactivo + hedged requests (1.6 s) para absorber picos TTFB y HTTP 503. */
+  LIVE_CACHE_MAX_ITEMS = 24,
+  LIVE_CACHE_MAX_BYTES = 64 * 1024 * 1024,
+  LIVE_CACHE_TTL_MS = 90000,
+  LIVE_PREFETCH_CONCURRENCY = 3,
+  LIVE_HEDGE_DELAY_MS = 1600,
+  LIVE_POLL_INTERVAL_MS = 3500,
   liveSegCache = new Map(),
   liveSegBytes = 0,
   liveSegInflight = new Map(),
+  livePrefetchActive = 0,
+  livePrefetchQueue = [],
+  livePollTimer = null,
+  livePollToken = null,
+  livePollInflight = false,
   TS_PACKET_BYTES = 188,
   HLS_SEGMENT_SECONDS = 10,
   /* Contadores de diagnóstico: permiten saber desde la app si los cortes son
@@ -140,18 +146,36 @@ function isValidSegmentPayload(buf, contentType) {
   if (contentType && /mpegurl|text\/html|application\/xml/i.test(String(contentType))) return false;
   return true;
 }
-function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth, overrideUrl) {
-  if (activeToken && activeToken !== tokenId) return;
-  if (getFreshLiveCache(targetUrl) || liveSegInflight.has(targetUrl)) return;
+function stopLiveManifestPoller() {
+  if (livePollTimer) {
+    clearInterval(livePollTimer);
+    livePollTimer = null;
+  }
+  livePollToken = null;
+  livePollInflight = false;
+  livePrefetchQueue = [];
+  livePrefetchActive = 0;
+}
+function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth, overrideUrl, onSettled) {
+  if (activeToken && activeToken !== tokenId) { if (onSettled) onSettled(); return; }
+  if (getFreshLiveCache(targetUrl) || liveSegInflight.has(targetUrl)) { if (onSettled) onSettled(); return; }
   var curFetchUrl = overrideUrl || targetUrl;
-  var state = { token: tokenId, req: null, waiters: [], idleTimer: null };
+  var state = { token: tokenId, req: null, waiters: [], idleTimer: null, retryTimer: null };
   liveSegInflight.set(targetUrl, state);
 
   var finished = false;
+  var notifySettled = function () {
+    if (onSettled) {
+      var cb = onSettled;
+      onSettled = null;
+      try { cb(); } catch (_) {}
+    }
+  };
   var finalize = function (result, shouldRetry) {
     if (finished) return;
     finished = true;
     if (state.idleTimer) { clearTimeout(state.idleTimer); state.idleTimer = null; }
+    if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
     var waiters = state.waiters || [];
     state.waiters = [];
     if (liveSegInflight.get(targetUrl) === state) liveSegInflight.delete(targetUrl);
@@ -160,10 +184,18 @@ function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth
       for (var w = 0; w < waiters.length; w++) {
         try { waiters[w](null); } catch (_) {}
       }
+      notifySettled();
       return;
     }
-    if (!result && shouldRetry && (attempt || 0) < 1 && (!activeToken || activeToken === tokenId)) {
-      fetchOnePrefetch(tokenId, targetUrl, tokenEntry, (attempt || 0) + 1, 0, targetUrl);
+    if (!result && shouldRetry && (attempt || 0) < 2 && (!activeToken || activeToken === tokenId)) {
+      var nextAttempt = (attempt || 0) + 1;
+      var delayMs = 500 * nextAttempt;
+      var rt = setTimeout(function () {
+        if (activeToken && activeToken !== tokenId) { notifySettled(); return; }
+        if (getFreshLiveCache(targetUrl) || liveSegInflight.has(targetUrl)) { notifySettled(); return; }
+        fetchOnePrefetch(tokenId, targetUrl, tokenEntry, nextAttempt, 0, targetUrl, onSettled);
+      }, delayMs);
+      if (rt.unref) rt.unref();
       return;
     }
     if (result) {
@@ -172,6 +204,7 @@ function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth
     for (var i = 0; i < waiters.length; i++) {
       try { waiters[i](result); } catch (_) {}
     }
+    notifySettled();
   };
   var resetIdle = function () {
     if (state.idleTimer) clearTimeout(state.idleTimer);
@@ -195,7 +228,7 @@ function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth
       if ((attempt || 0) > 0) built.options.agent = !1;
       resetIdle();
       var req = (built.secure ? https : http).request(built.options, function (res) {
-        if (res.socket) try { res.socket.setNoDelay(!0); } catch (_) {}
+        if (res.socket) try { res.socket.setNoDelay(!0); res.socket.setKeepAlive(!0, 15000); } catch (_) {}
         var sc = res.statusCode || 0;
         if ((sc === 301 || sc === 302 || sc === 303 || sc === 307 || sc === 308) && res.headers.location && hops < 3) {
           var nextUrl = urlmod.resolve(reqUrl, String(res.headers.location));
@@ -205,7 +238,7 @@ function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth
         }
         if (sc < 200 || sc >= 300) {
           res.resume();
-          return finalize(null, sc >= 500 || sc === 408);
+          return finalize(null, sc >= 500 || sc === 408 || sc === 530);
         }
         var chunks = [];
         var total = 0;
@@ -230,28 +263,114 @@ function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth
       });
       state.req = req;
       req.on("error", function () { finalize(null, true); });
-      req.on("socket", function (sock) { try { sock.setNoDelay(!0); } catch (_) {} });
+      req.on("socket", function (sock) { try { sock.setNoDelay(!0); sock.setKeepAlive(!0, 15000); } catch (_) {} });
       req.end();
     });
   }
   runRequest(curFetchUrl, redirectDepth || 0);
   return state;
 }
+function drainLivePrefetchQueue() {
+  while (livePrefetchActive < LIVE_PREFETCH_CONCURRENCY && livePrefetchQueue.length > 0) {
+    var job = livePrefetchQueue.shift();
+    if (!job || (activeToken && activeToken !== job.tokenId)) continue;
+    if (getFreshLiveCache(job.url) || liveSegInflight.has(job.url)) continue;
+    livePrefetchActive++;
+    (function (j) {
+      var decremented = false;
+      var done = function () {
+        if (decremented) return;
+        decremented = true;
+        if (livePrefetchActive > 0) livePrefetchActive--;
+        drainLivePrefetchQueue();
+      };
+      var st = fetchOnePrefetch(j.tokenId, j.url, j.tokenEntry, 0, 0, j.url, done);
+      if (!st) done();
+    })(job);
+  }
+}
 function prefetchLiveSegments(tokenId, segUrls, tokenEntry) {
   if (!Array.isArray(segUrls) || !segUrls.length) return;
   if (activeToken && activeToken !== tokenId) return;
-  // Limitar a los últimos 2 segmentos con concurrencia <= 2 para evitar HTTP 503 por ráfagas en CDNs en vivo
-  var recent = segUrls.slice(-LIVE_PREFETCH_CONCURRENCY);
-  var queue = recent.filter(function (u) {
-    return /^https?:\/\//i.test(u) && !getFreshLiveCache(u) && !liveSegInflight.has(u);
-  });
-  var launched = 0;
-  for (var i = queue.length - 1; i >= 0 && launched < LIVE_PREFETCH_CONCURRENCY; i--) {
-    fetchOnePrefetch(tokenId, queue[i], tokenEntry, 0, 0);
-    launched++;
+  // Ventana completa de hasta 6 segmentos (30 s HD) priorizando los más recientes
+  var win = segUrls.slice(-6);
+  for (var i = win.length - 1; i >= 0; i--) {
+    var u = win[i];
+    if (!/^https?:\/\//i.test(u) || getFreshLiveCache(u) || liveSegInflight.has(u)) continue;
+    var dup = false;
+    for (var q = 0; q < livePrefetchQueue.length; q++) {
+      if (livePrefetchQueue[q].url === u) { dup = true; break; }
+    }
+    if (!dup) livePrefetchQueue.push({ tokenId: tokenId, url: u, tokenEntry: tokenEntry });
   }
+  drainLivePrefetchQueue();
+}
+function pollLiveManifestOnce(tokenId, tokenEntry) {
+  if (livePollInflight) return;
+  if (!tokenEntry || !tokenEntry._mediaManifestUrl) return;
+  if (activeToken !== tokenId || !tokens[tokenId]) { stopLiveManifestPoller(); return; }
+  if (Date.now() - (tokenEntry._lastClientHitAt || 0) > 20000) { stopLiveManifestPoller(); return; }
+  livePollInflight = true;
+  function doFetch(reqUrl, hops) {
+    var reqEntry = {
+      url: reqUrl,
+      headers: tokenEntry.primaryHeaders || tokenEntry.headers || {},
+      resolvedIp: ""
+    };
+    resolveHostIp(reqEntry, function (ip) {
+      if (activeToken !== tokenId || !tokens[tokenId]) { livePollInflight = false; return; }
+      var built = mediaRequest(reqEntry, "GET", {}, ip);
+      var req = (built.secure ? https : http).request(built.options, function (res) {
+        var sc = res.statusCode || 0;
+        if ((sc === 301 || sc === 302 || sc === 303 || sc === 307 || sc === 308) && res.headers.location && hops < 3) {
+          var nextUrl = urlmod.resolve(reqUrl, String(res.headers.location));
+          res.resume();
+          doFetch(nextUrl, hops + 1);
+          return;
+        }
+        if (sc < 200 || sc >= 300) {
+          res.resume();
+          livePollInflight = false;
+          return;
+        }
+        var chunks = [];
+        res.on("data", function (c) { chunks.push(c); });
+        res.on("error", function () { livePollInflight = false; });
+        res.on("end", function () {
+          livePollInflight = false;
+          if (activeToken !== tokenId || !tokens[tokenId]) return;
+          var rawManifest = Buffer.concat(chunks).toString("utf8");
+          if (rawManifest.indexOf("#EXTINF") >= 0 && rawManifest.indexOf("#EXT-X-STREAM-INF") < 0) {
+            var rawLines = rawManifest.replace(/^\uFEFF/, "").split(/\r?\n/);
+            var segUrls = [];
+            for (var si = 0; si < rawLines.length; si++) {
+              var sl = rawLines[si].trim();
+              if (sl && sl.charAt(0) !== "#") segUrls.push(urlmod.resolve(reqUrl, sl));
+            }
+            if (segUrls.length) prefetchLiveSegments(tokenId, segUrls, tokenEntry);
+          }
+        });
+      });
+      req.setTimeout(4000, function () { try { req.destroy(); } catch (_) {} livePollInflight = false; });
+      req.on("error", function () { livePollInflight = false; });
+      req.on("socket", function (sock) { try { sock.setNoDelay(!0); sock.setKeepAlive(!0, 15000); } catch (_) {} });
+      req.end();
+    });
+  }
+  doFetch(tokenEntry._mediaManifestUrl, 0);
+}
+function armLiveManifestPoller(tokenId, tokenEntry) {
+  if (!tokenId || !tokenEntry || !tokenEntry._mediaManifestUrl) return;
+  if (livePollToken === tokenId && livePollTimer) return;
+  stopLiveManifestPoller();
+  livePollToken = tokenId;
+  livePollTimer = setInterval(function () {
+    pollLiveManifestOnce(tokenId, tokenEntry);
+  }, LIVE_POLL_INTERVAL_MS);
+  if (livePollTimer.unref) livePollTimer.unref();
 }
 function killActiveStreams() {
+  stopLiveManifestPoller();
   for (; activeUpstreams.length > 0;) {
     destroyConnection(activeUpstreams.shift());
   }
@@ -648,19 +767,34 @@ function forward(e, t, r, n) {
           try {
             t.socket.setNoDelay(!0);
           } catch (e) {}
-        var u = { upstream: null, res: t, req: e, up: null, idleTimer: null };
+        var u = { upstream: null, res: t, req: e, up: null, idleTimer: null, hedgeTimer: null, hedgeReq: null, hedgeRes: null };
         var clearIdle = function () {
           if (u.idleTimer) { clearTimeout(u.idleTimer); u.idleTimer = null; }
         };
+        var clearHedge = function () {
+          if (u.hedgeTimer) { clearTimeout(u.hedgeTimer); u.hedgeTimer = null; }
+        };
+        var cleanupHedgeReq = function () {
+          clearHedge();
+          if (u.hedgeRes) {
+            try { u.hedgeRes.destroy(); } catch (_) {}
+            u.hedgeRes = null;
+          }
+          if (u.hedgeReq) {
+            try { u.hedgeReq.destroy ? u.hedgeReq.destroy() : u.hedgeReq.abort(); } catch (_) {}
+            u.hedgeReq = null;
+          }
+        };
         var pDone = function () {
           clearIdle();
+          clearHedge();
           try { e.removeListener("aborted", p); } catch (_) {}
           try { t.removeListener("close", pClose); } catch (_) {}
           try { t.removeListener("finish", pDone); } catch (_) {}
           try { t.removeListener("error", p); } catch (_) {}
           var idx = activeUpstreams.indexOf(u);
           if (-1 !== idx) activeUpstreams.splice(idx, 1);
-          u.up = null; u.upstream = null;
+          u.up = null; u.upstream = null; u.hedgeReq = null; u.hedgeRes = null;
         };
         var pClose = function () { if (t.writableEnded || t.finished) return pDone(); p(); };
         (activeUpstreams.push(u),
@@ -668,19 +802,26 @@ function forward(e, t, r, n) {
           t.on("close", pClose),
           t.on("finish", pDone),
           t.on("error", p));
-        var retryUpstream = null,
-          c = (i ? https : http).request(l, function (o) {
-          if (((u.up = o), o.socket))
+        var canHedge = !!(r.isLive && r.isHlsChild && !/\.m3u8(?:$|[?#])/i.test(String(r.url || "")) && "GET" === e.method && !e.headers.range);
+        var winnerChosen = !1,
+          primaryFailed = !1,
+          hedgeLaunched = !1,
+          hedgeFailed = !1,
+          retryUpstream = null,
+          c = null;
+        function handleWinnerResponse(o, reqObj) {
+          if (((u.up = o), (u.upstream = reqObj), o.socket))
             try {
               o.socket.setNoDelay(!0);
+              o.socket.setKeepAlive(!0, 15000);
             } catch (e) {}
           (stats.reqs++,
             (stats.lastStatus = o.statusCode || 0),
             (stats.lastAt = Date.now()),
             o.statusCode >= 400 && stats.badStatus++);
-          if ((c.setTimeout(0), c.socket))
+          if ((reqObj.setTimeout(0), reqObj.socket))
             try {
-              c.socket.setTimeout(0);
+              reqObj.socket.setTimeout(0);
             } catch (e) {}
           var isManifestLike = /mpegurl/i.test(String(o.headers["content-type"] || "")) || /\.m3u8(?:$|[?#])/i.test(String(r.url || ""));
           var armDataIdle = function () {
@@ -690,7 +831,7 @@ function forward(e, t, r, n) {
               stats.timeouts++;
               stats.lastError = "stall mid-stream";
               try { o.destroy && o.destroy(); } catch (_) {}
-              try { c.destroy ? c.destroy() : c.abort(); } catch (_) {}
+              try { reqObj.destroy ? reqObj.destroy() : reqObj.abort(); } catch (_) {}
               if (!t.headersSent && retryUpstream) return retryUpstream(new Error("stall mid-stream"));
               try { if (!t.finished && !t.writableEnded) t.destroy(); } catch (_) {}
               p();
@@ -736,7 +877,7 @@ function forward(e, t, r, n) {
             r.isHlsChild &&
             !t.headersSent &&
             (502 === stCode || 503 === stCode || 504 === stCode || 530 === stCode) &&
-            (e._segRetries || 0) < 2
+            (e._segRetries || 0) < 3
           ) {
             e._segRetries = (e._segRetries || 0) + 1;
             e._freshSocketRetry = !0;
@@ -746,7 +887,7 @@ function forward(e, t, r, n) {
               if (!t.finished && !t.writableEnded && !e.aborted) {
                 forward(e, t, r, n);
               }
-            }, 250 * e._segRetries);
+            }, 300 * e._segRetries);
             if (segRetryTimer.unref) segRetryTimer.unref();
             return;
           }
@@ -822,6 +963,12 @@ function forward(e, t, r, n) {
                   isFirst
                 );
                 if (r.isLive && rawManifest.indexOf("#EXTINF") >= 0 && rawManifest.indexOf("#EXT-X-STREAM-INF") < 0) {
+                  var tokObj = tokens[n];
+                  if (tokObj) {
+                    tokObj._mediaManifestUrl = r.url;
+                    tokObj._lastClientHitAt = Date.now();
+                    armLiveManifestPoller(n, tokObj);
+                  }
                   var rawLines = rawManifest.replace(/^\uFEFF/, "").split(/\r?\n/);
                   var segUrls = [];
                   for (var si = 0; si < rawLines.length; si++) {
@@ -843,23 +990,103 @@ function forward(e, t, r, n) {
               })
             );
           }
+          var shouldCacheSeg = !!(r.isLive && r.isHlsChild && isOkStatus && "GET" === e.method && !e.headers.range);
+          var teeChunks = shouldCacheSeg ? [] : null;
+          var teeBytes = 0;
           armDataIdle();
-          o.on("data", function () { armDataIdle(); });
-          o.on("end", function () { clearIdle(); });
+          o.on("data", function (chunk) {
+            armDataIdle();
+            if (teeChunks && chunk) {
+              teeBytes += chunk.length;
+              if (teeBytes <= 8 * 1024 * 1024) teeChunks.push(chunk);
+              else teeChunks = null;
+            }
+          });
+          o.on("end", function () {
+            clearIdle();
+            if (teeChunks && teeBytes > 0) {
+              var fullSeg = Buffer.concat(teeChunks);
+              if (isValidSegmentPayload(fullSeg, i)) {
+                storeLiveCache(r.url, n, fullSeg, i, stCode);
+              }
+            }
+          });
           (t.writeHead(o.statusCode || 200, d),
             o.on("error", function () {
               p();
             }),
             o.pipe(t));
+        }
+        function pickLeg(o, reqObj, isHedge) {
+          if (winnerChosen || t.finished || e.aborted) {
+            try { o.resume(); } catch (_) {}
+            return;
+          }
+          var sc = o.statusCode || 0;
+          var isOk = sc >= 200 && sc < 300;
+          var otherAlive = isHedge ? !primaryFailed : (hedgeLaunched && !hedgeFailed);
+          if (!isOk && otherAlive) {
+            try { o.resume(); } catch (_) {}
+            if (isHedge) hedgeFailed = !0;
+            else primaryFailed = !0;
+            return;
+          }
+          winnerChosen = !0;
+          clearHedge();
+          if (isHedge) {
+            if (c) { try { c.destroy ? c.destroy() : c.abort(); } catch (_) {} }
+            u.hedgeReq = null; u.hedgeRes = null;
+          } else if (u.hedgeReq) {
+            try { u.hedgeReq.destroy ? u.hedgeReq.destroy() : u.hedgeReq.abort(); } catch (_) {}
+            u.hedgeReq = null; u.hedgeRes = null;
+          }
+          handleWinnerResponse(o, reqObj);
+        }
+        c = (i ? https : http).request(l, function (o) {
+          pickLeg(o, c, !1);
         });
+        if (canHedge) {
+          u.hedgeTimer = setTimeout(function () {
+            u.hedgeTimer = null;
+            if (winnerChosen || t.headersSent || t.finished || e.aborted) return;
+            hedgeLaunched = !0;
+            var hOpts = Object.assign({}, l, { agent: !1 });
+            var hr = (i ? https : http).request(hOpts, function (ho) {
+              u.hedgeRes = ho;
+              pickLeg(ho, hr, !0);
+            });
+            u.hedgeReq = hr;
+            hr.setTimeout(r.isLive ? 8000 : 15000, function () {
+              if (winnerChosen) return;
+              hedgeFailed = !0;
+              try { hr.abort(); } catch (_) {}
+              if (primaryFailed && retryUpstream) return retryUpstream(new Error("tiempo agotado"));
+            });
+            hr.on("error", function (err) {
+              if (winnerChosen) return;
+              hedgeFailed = !0;
+              if (primaryFailed && retryUpstream) return retryUpstream(err);
+            });
+            hr.on("socket", function (sock) {
+              try { sock.setNoDelay(!0); sock.setKeepAlive(!0, 15000); } catch (_) {}
+            });
+            hr.end();
+          }, LIVE_HEDGE_DELAY_MS);
+          if (u.hedgeTimer.unref) u.hedgeTimer.unref();
+        }
         if (((u.upstream = c), c.socket))
           try {
             c.socket.setNoDelay(!0);
+            c.socket.setKeepAlive(!0, 15000);
           } catch (e) {}
         (c.setTimeout(r.isLive ? 8000 : 15000, function () {
           /* Antes, un CDN con la IP filtrada se quedaba 25 s colgado y luego
              devolvía 504 sin probar nada más. Ahora el tiempo agotado entra
              en la misma cadena de rescate que un error de conexión. */
+          if (winnerChosen) return;
+          primaryFailed = !0;
+          if (hedgeLaunched && !hedgeFailed) { try { c.abort(); } catch (_) {} return; }
+          clearHedge();
           (stats.timeouts++, (stats.lastError = "tiempo agotado"));
           if (retryUpstream) return retryUpstream(new Error("tiempo agotado"));
           try {
@@ -868,6 +1095,7 @@ function forward(e, t, r, n) {
           p();
         }),
           (retryUpstream = function (o) {
+            cleanupHedgeReq();
             (stats.errors++,
               (stats.lastError = String((o && (o.code || o.message)) || "error")),
               (stats.lastAt = Date.now()));
@@ -990,11 +1218,17 @@ function forward(e, t, r, n) {
               } catch (e) {}
             p();
           }),
-          c.on("error", retryUpstream),
+          c.on("error", function (err) {
+            if (winnerChosen) return;
+            primaryFailed = !0;
+            if (hedgeLaunched && !hedgeFailed) return;
+            retryUpstream(err);
+          }),
           c.end());
       }
       function p() {
         clearIdle();
+        cleanupHedgeReq();
         try { e.removeListener("aborted", p); } catch (_) {}
         try { t.removeListener("close", pClose); } catch (_) {}
         try { t.removeListener("finish", pDone); } catch (_) {}
@@ -1070,6 +1304,7 @@ function handler(e, t) {
         }),
         void t.end("expired")
       );
+    s._lastClientHitAt = Date.now();
     var a = fromBase64Url(o[2]);
     if (!/^https?:\/\//i.test(a))
       return (
@@ -1183,6 +1418,7 @@ function handler(e, t) {
       }),
       void t.end("expired")
     );
+  c._lastClientHitAt = Date.now();
   c.isLive || -1 !== c.url.indexOf(".m3u8") || -1 === u.indexOf(".m3u8")
     ? forward(e, t, c, l)
     : sendVirtualHls(e, t, l, c);

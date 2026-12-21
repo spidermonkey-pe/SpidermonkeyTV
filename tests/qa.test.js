@@ -1184,7 +1184,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.3");
+    assert.equal(pkg.pcVersion, "3.1.4");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1192,7 +1192,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.3");
+    assert.equal(res.currentVersion, "3.1.4");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -1561,9 +1561,9 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
 
   it("anti-freeze streaming config is active across proxy.js, desktop-media.js, and app.js", () => {
     const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
-    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 2"));
+    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 3"));
     assert.ok(proxySrc.includes("stall mid-stream"), "proxy must abort stalled mid-stream transfers");
-    assert.ok(proxySrc.includes("maxSockets: 64"));
+    assert.ok(proxySrc.includes("maxSockets: 96"));
 
     const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
     assert.ok(relaySrc.includes('"-seekable","1","-multiple_requests","1"'), "ffmpeg-relay must reuse keep-alive sockets on seeks");
@@ -1571,9 +1571,9 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
 
     const mediaSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
     assert.ok(mediaSrc.includes("progressive: true"));
-    assert.ok(mediaSrc.includes("liveSyncDurationCount: 3"));
-    assert.ok(mediaSrc.includes("liveMaxLatencyDurationCount: 7"));
-    assert.ok(mediaSrc.includes("maxLiveSyncPlaybackRate: 1.06"));
+    assert.ok(mediaSrc.includes("liveSyncDurationCount: 4"));
+    assert.ok(mediaSrc.includes("liveMaxLatencyDurationCount: 10"));
+    assert.ok(mediaSrc.includes("maxLiveSyncPlaybackRate: 1.05"));
     assert.ok(mediaSrc.includes("fragLoadingTimeOut: 8000"));
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
@@ -1878,5 +1878,132 @@ describe("v3.1.3 live TV & Deportivos anti-freeze / anti-black-screen fixes", ()
     assert.ok(appJs.includes('Fe.onplay=function(){Ss=!1,Vr("none"),"vod"===ee.playerMode&&('), "onplay must clear pause icon in live mode");
     assert.ok(appJs.includes('Ns("softrecover")'), "Bs() watchdog must attempt soft recovery before full reload");
     assert.ok(appJs.includes('setLiveUserPaused:function(v){ws=!!v;}'), "window.__xuper must expose setLiveUserPaused");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. v3.1.4 Turbo RAM buffer, hedged request racing & Windows priority hooks
+// ---------------------------------------------------------------------------
+describe("v3.1.4 turbo buffer, hedged requests & Windows priority", () => {
+  it("proxy.js races a hedged fresh-socket request after 1.6s when primary live .ts request hangs", async () => {
+    const px = require(path.join(SERVICE_DIR, "proxy.js"));
+    const goodTs = Buffer.alloc(188 * 10, 0x47);
+    let hitCount = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/live.m3u8") {
+        const body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXTINF:5.000,\nhedge.ts\n";
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/hedge.ts") {
+        hitCount++;
+        if (hitCount === 1) {
+          // Hang first request silently for 5s (simulates CacheFly edge stall)
+          const t = setTimeout(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": goodTs.length });
+              res.end(goodTs);
+            }
+          }, 5000);
+          if (t.unref) t.unref();
+          req.on("close", () => clearTimeout(t));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": goodTs.length });
+        res.end(goodTs);
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    await new Promise((resolve, reject) => px.start((err) => (err ? reject(err) : resolve())));
+    try {
+      const tok = px.add(`http://127.0.0.1:${port}/live.m3u8`, {}, 0, "127.0.0.1", null, true, false);
+      const segUrl = `${px.baseUrl()}/hls/${tok}/${Buffer.from(`http://127.0.0.1:${port}/hedge.ts`).toString("base64url")}`;
+      const t0 = Date.now();
+      const res = await httpGetBuffer(segUrl, 6000);
+      const elapsed = Date.now() - t0;
+      assert.equal(res.status, 200);
+      assert.equal(res.body[0], 0x47);
+      assert.ok(hitCount >= 2, "hedged request must fire a 2nd parallel attempt");
+      assert.ok(elapsed < 2800, `expected hedged win in <2800ms, got ${elapsed}ms`);
+    } finally {
+      srv.closeAllConnections && srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+      px.close();
+    }
+  });
+
+  it("proxy.js caches full 6-segment live window via rolling 3-worker prefetch and tees forward() responses into RAM", async () => {
+    const px = require(path.join(SERVICE_DIR, "proxy.js"));
+    const goodTs = Buffer.alloc(188 * 8, 0x47);
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/live6.m3u8") {
+        const body = [
+          "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:5",
+          "#EXTINF:5,", "s1.ts", "#EXTINF:5,", "s2.ts", "#EXTINF:5,", "s3.ts",
+          "#EXTINF:5,", "s4.ts", "#EXTINF:5,", "s5.ts", "#EXTINF:5,", "s6.ts"
+        ].join("\n") + "\n";
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      if (/^\/(?:s[1-6]|direct)\.ts$/.test(req.url)) {
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": goodTs.length });
+        res.end(goodTs);
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    await new Promise((resolve, reject) => px.start((err) => (err ? reject(err) : resolve())));
+    try {
+      const tok = px.add(`http://127.0.0.1:${port}/live6.m3u8`, {}, 0, "127.0.0.1", null, true, false);
+      const mRes = await httpGetBuffer(`${px.baseUrl()}/media/${tok}/stream.m3u8`, 5000);
+      assert.equal(mRes.status, 200);
+      await new Promise((r) => setTimeout(r, 350));
+      assert.ok(px.cacheStats().items >= 5, `expected >=5 cached segments from 6-seg rolling prefetch, got ${px.cacheStats().items}`);
+
+      // Direct forward() fetch must tee into RAM cache so 2nd fetch returns X-Proxy-Cache: HIT
+      const directUrl = `${px.baseUrl()}/hls/${tok}/${Buffer.from(`http://127.0.0.1:${port}/direct.ts`).toString("base64url")}`;
+      const r1 = await httpGetBuffer(directUrl, 5000);
+      assert.equal(r1.status, 200);
+      assert.equal(r1.body[0], 0x47);
+      const r2 = await new Promise((resolve, reject) => {
+        http.get(directUrl, (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, cache: res.headers["x-proxy-cache"], buf: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.cache, "HIT", "forward() live segment must be cached in RAM for instant repeat HIT");
+    } finally {
+      srv.closeAllConnections && srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+      px.close();
+    }
+  });
+
+  it("Windows priority, powerSaveBlocker, 64MB RAM cache, and maxSockets optimizations are wired", () => {
+    const mainSrc = fs.readFileSync(path.join(APP_DIR, "main.js"), "utf8");
+    assert.ok(mainSrc.includes("PRIORITY_ABOVE_NORMAL"), "main.js must boost process priority");
+    assert.ok(mainSrc.includes("powerSaveBlocker.start"), "main.js must prevent display/NIC sleep");
+    assert.ok(mainSrc.includes("disable-backgrounding-occluded-windows"), "main.js must prevent throttling when occluded");
+
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    assert.ok(idxSrc.includes("maxSockets=64"), "service/index must raise globalAgent maxSockets to 64");
+    assert.ok(idxSrc.includes("PRIORITY_ABOVE_NORMAL"), "service/index must boost /liveTs ffmpeg priority");
+
+    const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
+    assert.ok(relaySrc.includes("PRIORITY_ABOVE_NORMAL"), "ffmpeg-relay must boost ffmpeg child priority");
+
+    const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
+    assert.ok(proxySrc.includes("LIVE_CACHE_MAX_BYTES = 64 * 1024 * 1024"), "proxy must allocate 64MB RAM ring buffer");
+    assert.ok(proxySrc.includes("LIVE_HEDGE_DELAY_MS = 1600"), "proxy must hedge stalled segments after 1.6s");
+    assert.ok(proxySrc.includes("LIVE_POLL_INTERVAL_MS = 3500"), "proxy must proactively poll live manifests every 3.5s");
   });
 });

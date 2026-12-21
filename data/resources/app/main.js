@@ -1,8 +1,14 @@
 "use strict";
-const { app, BrowserWindow, dialog, shell, ipcMain, screen } = require("electron");
+const { app, BrowserWindow, dialog, shell, ipcMain, screen, powerSaveBlocker } = require("electron");
+const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const http = require("node:http");
+try {
+  if (os.constants && os.constants.priority && typeof os.setPriority === "function") {
+    os.setPriority(process.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+  }
+} catch (_) {}
 
 const VALID_VIDEO_PROFILES = ["auto", "nvidia", "amd_intel", "opengl", "low_end"];
 const gpuProfilePath = path.join(app.getPath("userData"), "gpu-profile.json");
@@ -51,6 +57,7 @@ app.commandLine.appendSwitch("disk-cache-size", "268435456");
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
@@ -61,6 +68,7 @@ else {
   let exitConfirmed = false;
   let rendererReady = false;
   let dlnaController = null;
+  let powerSaveBlockerId = null;
   const userDataDir = app.getPath("userData");
   fs.mkdirSync(userDataDir, { recursive: true });
   const logPath = path.join(userDataDir, "desktop.log");
@@ -331,6 +339,7 @@ else {
       ipcMain.handle("xuper:app:relaunch", event => {
         if (!mainWindow || event.sender !== mainWindow.webContents) throw new Error("No autorizado");
         quitting = true;
+        try { if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) powerSaveBlocker.stop(powerSaveBlockerId); } catch (_) {}
         try { dlnaController && dlnaController.shutdown && dlnaController.shutdown(); } catch (_) {}
         try { desktopService && desktopService.shutdown && desktopService.shutdown(); } catch (_) {}
         app.relaunch();
@@ -349,6 +358,11 @@ else {
         return { ok: true };
       });
 
+      try {
+        if (powerSaveBlocker && typeof powerSaveBlocker.start === "function") {
+          powerSaveBlockerId = powerSaveBlocker.start("prevent-display-sleep");
+        }
+      } catch (_) {}
       desktopService = require("./service/index.js");
       await waitForService(12000);
       log("servicio local 3.1.96 listo en puerto " + process.env.XUPER_SERVICE_PORT);
@@ -369,6 +383,7 @@ else {
   app.on("before-quit", () => {
     if (quitting) return;
     quitting = true;
+    try { if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) powerSaveBlocker.stop(powerSaveBlockerId); } catch (_) {}
     try { dlnaController && dlnaController.shutdown && dlnaController.shutdown(); } catch (_) {}
     try { desktopService && desktopService.shutdown && desktopService.shutdown(); } catch (_) {}
   });
