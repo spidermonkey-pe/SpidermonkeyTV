@@ -40,8 +40,34 @@
       }));
     } catch (_) {}
   }
+  function isHevcLevel(lv) {
+    if (!lv) return false;
+    var c = String(lv.videoCodec || lv.codecs || (lv.attrs && lv.attrs.CODECS) || "").toLowerCase();
+    return /hvc1|hev1|hevc|h\.?265|dvh1|dvhe/.test(c);
+  }
+  function classifyPlaybackError(data) {
+    var d = data || {};
+    var details = String(d.details || "");
+    var type = String(d.type || "");
+    var code = Number(d.response && d.response.code || 0);
+    var reason = String((d.err && d.err.message) || d.reason || "");
+    if (details === "bufferAddCodecError" || /codec|hevc|hvc1|hev1|mp2|ac-3|ec-3/i.test(reason)) {
+      return { category: "codec", fatal: !!d.fatal, code: code, details: details };
+    }
+    if (code === 401 || code === 403 || code === 410 || code === 451) {
+      return { category: "auth", fatal: !!d.fatal, code: code, details: details };
+    }
+    if (code === 404 || code >= 500 || type === "networkError" || /LoadError|TimeOut/i.test(details)) {
+      return { category: "network", fatal: !!d.fatal, code: code, details: details };
+    }
+    if (details === "bufferStalledError" || type === "mediaError" || /buffer|fragParsing/i.test(details)) {
+      return { category: "media", fatal: !!d.fatal, code: code, details: details };
+    }
+    return { category: "unknown", fatal: !!d.fatal, code: code, details: details };
+  }
   function pickHighestVideoLevel(hls) {
     if (!hls || !Array.isArray(hls.levels) || !hls.levels.length) return -1;
+    var bestAvc1080 = -1, bestAvc1080Score = -1;
     var bestIdx1080 = -1, bestScore1080 = -1;
     var bestIdxAny = -1, bestScoreAny = -1;
     for (var i = 0; i < hls.levels.length; i++) {
@@ -50,7 +76,12 @@
       var w = Number(lv && lv.width || 0);
       var br = Number(lv && lv.bitrate || 0);
       if (h === 0 && w === 0) continue;
+      var hevc = isHevcLevel(lv);
       var score = (h * 1000000) + (w * 1000) + Math.round(br / 1000);
+      if (h <= 1088 && !hevc && score > bestAvc1080Score) {
+        bestAvc1080Score = score;
+        bestAvc1080 = i;
+      }
       if (h <= 1088 && score > bestScore1080) {
         bestScore1080 = score;
         bestIdx1080 = i;
@@ -60,7 +91,7 @@
         bestIdxAny = i;
       }
     }
-    return bestIdx1080 >= 0 ? bestIdx1080 : bestIdxAny;
+    return bestAvc1080 >= 0 ? bestAvc1080 : (bestIdx1080 >= 0 ? bestIdx1080 : bestIdxAny);
   }
   function stop(video) {
     if (!video) return;
@@ -238,7 +269,8 @@
           var lv = levels[i] || {};
           var h = Number(lv.height || 0), w = Number(lv.width || 0), br = Number(lv.bitrate || 0);
           if (h === 0 && w === 0) continue;
-          var score = (h <= 1088 ? 10000000000 : 0) + (h * 1000000) + (w * 1000) + Math.round(br / 1000);
+          var hevc = isHevcLevel(lv);
+          var score = ((h <= 1088 && !hevc) ? 20000000000 : (h <= 1088 ? 10000000000 : 0)) + (h * 1000000) + (w * 1000) + Math.round(br / 1000);
           if (score > bestScore) { bestScore = score; bestIdx = i; }
         }
         return bestIdx;
@@ -300,9 +332,11 @@
       }
       hls.on(window.Hls.Events.ERROR, function (event, data) {
         if (!data) return;
+        var errInfo = classifyPlaybackError(data);
         if (data.fatal || data.details === "bufferStalledError" || data.details === "bufferAddCodecError") {
           emitTrace("hls_error", {
             mode: isLiveStream ? "live" : "vod",
+            category: errInfo.category,
             fatal: !!data.fatal,
             type: data.type || "",
             details: data.details || "",
@@ -393,6 +427,14 @@
           return Number(lv && lv.height || 0) > 0 || Number(lv && lv.width || 0) > 0;
         });
         var best = pickHighestVideoLevel(hls);
+        if (best >= 0 && videoLevels.length > 1) {
+          var hasHigherOrHevc = videoLevels.some(function (lv) {
+            return Number(lv && lv.height || 0) > 1088 || isHevcLevel(lv);
+          });
+          if (hasHigherOrHevc && !isHevcLevel(hls.levels[best])) {
+            try { hls.autoLevelCapping = best; } catch (_) {}
+          }
+        }
         if (best >= 0 && videoLevels.length <= 1 && hls.levels && hls.levels.length > 1) {
           // Single video level + audio-only track: avoid starting on audio-only variant
           try { hls.loadLevel = best; } catch (_) {}
@@ -505,6 +547,8 @@
     stop: stop,
     current: current,
     pickHighestVideoLevel: pickHighestVideoLevel,
+    classifyPlaybackError: classifyPlaybackError,
+    isHevcLevel: isHevcLevel,
     recoverLive: recoverLive,
     resumeLive: resumeLive
   };

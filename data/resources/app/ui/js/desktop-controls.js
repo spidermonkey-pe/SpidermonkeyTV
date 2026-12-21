@@ -578,6 +578,23 @@
       liveVolWrap.appendChild(liveMute);
       liveVolWrap.appendChild(liveVol);
       var ddNode = document.getElementById("desktop-tools-dropdown");
+      if (!document.getElementById("dpb-prev-channel")) {
+        var prevChBtn = document.createElement("button");
+        prevChBtn.type = "button";
+        prevChBtn.id = "dpb-prev-channel";
+        prevChBtn.className = "desktop-tool-button dpb-prev-channel dpb-live-only";
+        prevChBtn.textContent = "↩ Anterior";
+        prevChBtn.title = "Canal anterior (B)";
+        prevChBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          if (window.__xuper && typeof window.__xuper.previousChannel === "function") {
+            window.__xuper.previousChannel();
+          }
+          showBar();
+        });
+        if (ddNode && ddNode.parentNode === topTools) topTools.insertBefore(prevChBtn, ddNode);
+        else topTools.appendChild(prevChBtn);
+      }
       if (ddNode && ddNode.parentNode === topTools) topTools.insertBefore(liveVolWrap, ddNode);
       else topTools.appendChild(liveVolWrap);
     }
@@ -1682,6 +1699,10 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       if (dpbBridge) dpbBridge.stepSpeed(key === "]" ? 1 : -1);
+    } else if (key === "b" && window.__xuper && window.__xuper.state && window.__xuper.state.playerMode === "live" && typeof window.__xuper.previousChannel === "function") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      window.__xuper.previousChannel();
     }
   }, true);
 
@@ -2623,15 +2644,30 @@
     if (existing) return existing;
 
     var svcBase = (window.XUPERTV_API && window.XUPERTV_API.devServiceUrl) || "http://127.0.0.1:8915";
+    function formatDateKey(offsetDays) {
+      var d = new Date();
+      d.setDate(d.getDate() + (offsetDays || 0));
+      var y = d.getFullYear();
+      var m = String(d.getMonth() + 1).padStart(2, "0");
+      var day = String(d.getDate()).padStart(2, "0");
+      return "" + y + m + day;
+    }
+    var DATES = [
+      { id: formatDateKey(-1), label: "Ayer" },
+      { id: "", label: "Hoy" },
+      { id: formatDateKey(1), label: "Mañana" }
+    ];
     var state = {
       sport: "all",
       status: "all",
       section: "all",
+      dateKey: "",
       q: "",
       events: [],
       channels: [],
       loading: false,
-      loadedOnce: false
+      loadedOnce: false,
+      reqSeq: 0
     };
 
     var SPORTS = [
@@ -2684,6 +2720,7 @@
         '<div class="dsports-toolbar">' +
           '<div class="dsports-pills" id="dsports-sport-pills"></div>' +
           '<div class="dsports-toolbar-right">' +
+            '<div class="dsports-date-pills" id="dsports-date-pills"></div>' +
             '<div class="dsports-status-pills" id="dsports-status-pills"></div>' +
             '<div class="dsports-view-pills" id="dsports-view-pills">' +
               '<button type="button" class="dsports-pill is-active" data-section="all">Todo</button>' +
@@ -2709,11 +2746,29 @@
             '<div class="dsports-channels-grid" id="dsports-channels-grid"></div>' +
           '</section>' +
         '</div>' +
+        '<div class="dsports-detail-modal" id="dsports-detail-modal" aria-hidden="true">' +
+          '<div class="dsports-detail-dialog" role="dialog" aria-modal="true">' +
+            '<div class="dsports-detail-head">' +
+              '<div>' +
+                '<div class="dsports-detail-title" id="dsports-detail-title">Detalles del partido</div>' +
+                '<div class="dsports-detail-sub" id="dsports-detail-sub">Cargando estadísticas…</div>' +
+              '</div>' +
+              '<button type="button" class="dsports-btn dsports-btn-close" id="dsports-detail-close" title="Cerrar (Esc)">✕</button>' +
+            '</div>' +
+            '<div class="dsports-detail-body" id="dsports-detail-body"></div>' +
+          '</div>' +
+        '</div>' +
       '</div>';
     document.body.appendChild(overlay);
 
     var sportPillsEl = overlay.querySelector("#dsports-sport-pills");
+    var datePillsEl = overlay.querySelector("#dsports-date-pills");
     var statusPillsEl = overlay.querySelector("#dsports-status-pills");
+    var detailModalEl = overlay.querySelector("#dsports-detail-modal");
+    var detailTitleEl = overlay.querySelector("#dsports-detail-title");
+    var detailSubEl = overlay.querySelector("#dsports-detail-sub");
+    var detailBodyEl = overlay.querySelector("#dsports-detail-body");
+    var detailCloseBtn = overlay.querySelector("#dsports-detail-close");
     var viewPillsEl = overlay.querySelector("#dsports-view-pills");
     var searchEl = overlay.querySelector("#dsports-search");
     var refreshBtn = overlay.querySelector("#dsports-refresh");
@@ -2741,6 +2796,12 @@
         return '<button type="button" class="dsports-pill' + (state.sport === s.id ? " is-active" : "") + '" data-sport="' + s.id + '">' +
           '<span>' + s.icon + '</span><span>' + s.label + '</span></button>';
       }).join("");
+      if (datePillsEl) {
+        datePillsEl.innerHTML = DATES.map(function (dt) {
+          return '<button type="button" class="dsports-pill' + (state.dateKey === dt.id ? " is-active" : "") + '" data-date="' + dt.id + '">' +
+            dt.label + '</button>';
+        }).join("");
+      }
       statusPillsEl.innerHTML = STATUSES.map(function (st) {
         return '<button type="button" class="dsports-pill' + (state.status === st.id ? " is-active" : "") + (st.id === "live" ? " is-live-pill" : "") + '" data-status="' + st.id + '">' +
           st.label + '</button>';
@@ -2748,6 +2809,66 @@
       Array.prototype.forEach.call(viewPillsEl.querySelectorAll("[data-section]"), function (b) {
         b.classList.toggle("is-active", b.getAttribute("data-section") === state.section);
       });
+    }
+
+    function closeDetailModal() {
+      if (!detailModalEl) return;
+      detailModalEl.classList.remove("is-open");
+      detailModalEl.setAttribute("aria-hidden", "true");
+    }
+
+    function openDetailModal(ev) {
+      if (!detailModalEl || !ev || !ev.id) return;
+      detailTitleEl.textContent = (ev.away && ev.away.name || "TBD") + " vs " + (ev.home && ev.home.name || "TBD");
+      detailSubEl.textContent = [ev.league || ev.sportLabel, ev.statusText || formatMatchTime(ev.date)].filter(Boolean).join(" · ");
+      detailBodyEl.innerHTML = '<div class="dsports-empty">Cargando detalles y estadísticas de ESPN…</div>';
+      detailModalEl.classList.add("is-open");
+      detailModalEl.setAttribute("aria-hidden", "false");
+      callService("sportsEventDetail", { eventId: ev.id, sport: ev.sport || "soccer" })
+        .then(function (res) {
+          if (!res || !res.returnValue) {
+            detailBodyEl.innerHTML = '<div class="dsports-empty">No hay estadísticas detalladas disponibles para este evento aún.</div>';
+            return;
+          }
+          var parts = [];
+          if (res.venue || res.attendance) {
+            var meta = [];
+            if (res.venue) meta.push("🏟️ " + escapeHtml(res.venue));
+            if (res.attendance > 0) meta.push("👥 " + Number(res.attendance).toLocaleString("es-PE") + " esp.");
+            parts.push('<div class="dsports-detail-meta">' + meta.join(" &nbsp;·&nbsp; ") + '</div>');
+          }
+          if (Array.isArray(res.formations) && res.formations.length) {
+            parts.push('<div class="dsports-detail-block"><h4>Formaciones</h4><div class="dsports-detail-chips">' +
+              res.formations.map(function (f) { return '<span class="dsports-bcast-chip">' + escapeHtml(f.team + ": " + f.formation) + '</span>'; }).join("") +
+              '</div></div>');
+          }
+          if (Array.isArray(res.teams) && res.teams.length >= 2 && Array.isArray(res.teams[0].statistics) && res.teams[0].statistics.length) {
+            var t0 = res.teams[0], t1 = res.teams[1];
+            var rows = t0.statistics.slice(0, 8).map(function (st, si) {
+              var st1 = (t1.statistics && t1.statistics[si]) || { value: "-" };
+              return '<div class="dsports-stat-row"><span>' + escapeHtml(st.value) + '</span><span class="dsports-stat-lbl">' + escapeHtml(st.label || st.name) + '</span><span>' + escapeHtml(st1.value) + '</span></div>';
+            }).join("");
+            parts.push('<div class="dsports-detail-block"><h4>Estadísticas (' + escapeHtml(t0.abbreviation || t0.name) + ' vs ' + escapeHtml(t1.abbreviation || t1.name) + ')</h4><div class="dsports-stat-table">' + rows + '</div></div>');
+          }
+          if (Array.isArray(res.keyEvents) && res.keyEvents.length) {
+            parts.push('<div class="dsports-detail-block"><h4>Incidencias</h4><div class="dsports-key-events">' +
+              res.keyEvents.slice(0, 12).map(function (ke) {
+                return '<div class="dsports-ke-row"><span class="dsports-ke-clock">' + escapeHtml(ke.clock || "•") + '</span><span>' + escapeHtml(ke.text || ke.type) + '</span></div>';
+              }).join("") +
+              '</div></div>');
+          }
+          if (Array.isArray(res.broadcasts) && res.broadcasts.length) {
+            parts.push('<div class="dsports-detail-block"><h4>Transmisión</h4><div class="dsports-detail-chips">' +
+              res.broadcasts.map(function (b) { return '<span class="dsports-bcast-chip">' + escapeHtml(b) + '</span>'; }).join("") +
+              '</div></div>');
+          }
+          detailBodyEl.innerHTML = parts.length
+            ? parts.join("")
+            : '<div class="dsports-empty">Aún no hay estadísticas detalladas para este encuentro.</div>';
+        })
+        .catch(function () {
+          detailBodyEl.innerHTML = '<div class="dsports-empty">No se pudieron cargar las estadísticas de ESPN en este momento.</div>';
+        });
     }
 
     function renderEventsAndChannels() {
@@ -2799,10 +2920,15 @@
           var broadcasts = Array.isArray(ev.broadcasts) && ev.broadcasts.length
             ? ev.broadcasts.slice(0, 2).map(function (b) { return '<span class="dsports-bcast-chip">' + escapeHtml(b) + '</span>'; }).join("")
             : '<span class="dsports-bcast-chip is-muted">ESPN</span>';
-          var firstCh = ev.matchedChannels && ev.matchedChannels[0];
-          var ctaHtml = firstCh
-            ? '<button type="button" class="dsports-match-cta is-matched" data-ev-idx="' + idx + '">▶ Ver en ' + escapeHtml(firstCh.name) + '</button>'
+          var matchedChs = Array.isArray(ev.matchedChannels) ? ev.matchedChannels.slice(0, 2) : [];
+          var ctaHtml = matchedChs.length
+            ? matchedChs.map(function (ch, cIdx) {
+                return '<button type="button" class="dsports-match-cta is-matched" data-ev-idx="' + idx + '" data-ev-ch-idx="' + cIdx + '">▶ ' + escapeHtml(ch.name) + '</button>';
+              }).join("")
             : '<button type="button" class="dsports-match-cta" data-ev-scroll="1">📺 Ver canales</button>';
+          var detailBtnHtml = ev.id
+            ? '<button type="button" class="dsports-match-detail-btn" data-ev-detail="' + idx + '" title="Ver estadísticas y detalles">ℹ Detalles</button>'
+            : "";
 
           return '<article class="dsports-match-card ' + badgeCls + '">' +
             '<div class="dsports-match-top">' +
@@ -2814,8 +2940,8 @@
               '<div class="dsports-team-row">' + homeLogo + '<span class="dsports-team-name">' + escapeHtml(ev.home && ev.home.name || "TBD") + '</span><span class="dsports-team-score">' + homeScore + '</span></div>' +
             '</div>' +
             '<div class="dsports-match-foot">' +
-              '<div class="dsports-bcasts">' + broadcasts + '</div>' +
-              ctaHtml +
+              '<div class="dsports-bcasts">' + broadcasts + detailBtnHtml + '</div>' +
+              '<div class="dsports-match-ctas">' + ctaHtml + '</div>' +
             '</div>' +
           '</article>';
         }).join("");
@@ -2824,10 +2950,18 @@
           btn.addEventListener("click", function (ev) {
             ev.stopPropagation();
             var idx = parseInt(btn.getAttribute("data-ev-idx"), 10);
+            var chIdx = parseInt(btn.getAttribute("data-ev-ch-idx") || "0", 10) || 0;
             var item = displayEvents[idx];
-            if (item && item.matchedChannels && item.matchedChannels[0]) {
-              playChannel(item.matchedChannels[0]);
+            if (item && item.matchedChannels && item.matchedChannels[chIdx]) {
+              playChannel(item.matchedChannels[chIdx]);
             }
+          });
+        });
+        Array.prototype.forEach.call(eventsGridEl.querySelectorAll("[data-ev-detail]"), function (btn) {
+          btn.addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            var idx = parseInt(btn.getAttribute("data-ev-detail"), 10);
+            if (displayEvents[idx]) openDetailModal(displayEvents[idx]);
           });
         });
         Array.prototype.forEach.call(eventsGridEl.querySelectorAll("[data-ev-scroll]"), function (btn) {
@@ -2874,15 +3008,17 @@
       return fetch(url).then(function (r) { return r.json(); });
     }
 
-    function loadSportsData(forceRefresh) {
-      if (state.loading) return;
+    function loadSportsData(forceRefresh, allowParallel) {
+      if (state.loading && !allowParallel) return;
+      var mySeq = ++state.reqSeq;
       state.loading = true;
       statusLineEl.textContent = forceRefresh ? "Actualizando marcadores ESPN y canales…" : "Sincronizando eventos deportivos en vivo…";
       renderEventsAndChannels();
       Promise.all([
-        callService("sportsEvents", { sport: "all", forceRefresh: !!forceRefresh }).catch(function () { return null; }),
+        callService("sportsEvents", { sport: "all", date: state.dateKey || "", forceRefresh: !!forceRefresh }).catch(function () { return null; }),
         callService("sportsChannels", { limit: 180 }).catch(function () { return null; })
       ]).then(function (results) {
+        if (mySeq !== state.reqSeq) return;
         var evRes = results[0];
         var chRes = results[1];
         if (evRes && evRes.returnValue && Array.isArray(evRes.events)) {
@@ -2893,9 +3029,10 @@
         }
         state.loading = false;
         state.loadedOnce = true;
-        statusLineEl.textContent = "Datos en vivo de ESPN · Haz clic en un partido con señal o en cualquier canal deportivo para verlo.";
+        statusLineEl.textContent = "Datos en vivo de ESPN · Haz clic en un partido con señal, en ℹ Detalles o en cualquier canal deportivo.";
         renderEventsAndChannels();
       }).catch(function () {
+        if (mySeq !== state.reqSeq) return;
         state.loading = false;
         state.loadedOnce = true;
         statusLineEl.textContent = "Sin conexión con ESPN por ahora. Puedes seguir reproduciendo los canales deportivos locales.";
@@ -2903,6 +3040,21 @@
       });
     }
 
+    if (datePillsEl) {
+      datePillsEl.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("[data-date]") : null;
+        if (!btn) return;
+        var nextKey = btn.getAttribute("data-date") || "";
+        if (nextKey === state.dateKey) return;
+        state.dateKey = nextKey;
+        renderPills();
+        loadSportsData(false, true);
+      });
+    }
+    if (detailCloseBtn) detailCloseBtn.addEventListener("click", closeDetailModal);
+    if (detailModalEl) detailModalEl.addEventListener("click", function (ev) {
+      if (ev.target === detailModalEl) closeDetailModal();
+    });
     sportPillsEl.addEventListener("click", function (ev) {
       var btn = ev.target && ev.target.closest ? ev.target.closest("[data-sport]") : null;
       if (!btn) return;
@@ -2936,6 +3088,12 @@
     document.addEventListener("keydown", function (ev) {
       if (!overlay.classList.contains("is-open")) return;
       if (ev.key === "Escape" || ev.keyCode === 27) {
+        if (detailModalEl && detailModalEl.classList.contains("is-open")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeDetailModal();
+          return;
+        }
         if (document.activeElement === searchEl && searchEl.value) {
           ev.preventDefault();
           ev.stopPropagation();

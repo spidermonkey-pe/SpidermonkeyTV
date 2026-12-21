@@ -1184,7 +1184,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.7");
+    assert.equal(pkg.pcVersion, "3.1.8");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1192,7 +1192,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.7");
+    assert.equal(res.currentVersion, "3.1.8");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -2309,5 +2309,115 @@ describe("v3.1.7 VisionQuest/HEVC auto-H264 & series episode switching fixes", (
     const interceptSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-video-intercept.js"), "utf8");
     assert.ok(interceptSrc.includes("this.__xtPreFixUrl = \"\";"), "src reset must clear __xtPreFixUrl");
     assert.ok(interceptSrc.includes("window.__xuperDesktopPlayback = null;"), "src reset must clear __xuperDesktopPlayback");
+  });
+});
+
+// =========================================================================
+// 11. v3.1.8 APK-inspired streaming, caching & sports optimizations
+// =========================================================================
+describe("v3.1.8 APK-inspired streaming, caching & sports optimizations", () => {
+  it("magis.js has single-flight SLB, parallel loadPlay/getSlb, anti-stampede session recovery & prefetchVod", () => {
+    const magisSrc = fs.readFileSync(path.join(SERVICE_DIR, "magis.js"), "utf8");
+    assert.ok(magisSrc.includes("SLB_TTL=6e5"), "SLB TTL should be extended to 10 minutes");
+    assert.ok(magisSrc.includes("var slbInflight=null;"), "getSlb must use single-flight coalescing");
+    assert.ok(magisSrc.includes("prewarmSlbDns(n)"), "getSlb must pre-resolve VOD CDN hostnames");
+    assert.ok(magisSrc.includes("var sessionRecoveryAt=0,"), "call() must guard against session recovery stampedes");
+    assert.ok(magisSrc.includes("Date.now()-sessionRecoveryAt<2500"), "session recovery cooldown must be present");
+    assert.ok(magisSrc.includes("function _finishResolve()"), "resolve() must run loadPlay and getSlb in parallel");
+    assert.ok(magisSrc.includes("function prefetchVod("), "magis must define prefetchVod");
+    assert.ok(magisSrc.includes("prefetchVod:prefetchVod"), "magis must export prefetchVod");
+    assert.ok(magisSrc.includes('getLiveChannels(76206,1,150'), "warmCatalogs must pre-warm Deportivos core category");
+    assert.ok(magisSrc.includes('"featured"'), "warmCatalogs must pre-warm featured catalog");
+
+    const magisMod = require(path.join(SERVICE_DIR, "magis.js"));
+    assert.equal(typeof magisMod.prefetchVod, "function");
+  });
+
+  it("sports.js supports disk cache, ?limit=1000, date filtering, expanded LatAm aliases & up to 4 matches", () => {
+    const sportsSrc = fs.readFileSync(path.join(SERVICE_DIR, "sports.js"), "utf8");
+    assert.ok(sportsSrc.includes("sports-cache.json"), "sports.js must persist disk cache");
+    assert.ok(sportsSrc.includes("scoreboard?limit=1000"), "sports.js must request ?limit=1000 from ESPN");
+    assert.ok(sportsSrc.includes("site.web.api.espn.com"), "sports.js must keep site.web.api.espn.com (never 403 site.api.espn.com)");
+    assert.ok(!sportsSrc.includes("https://site.api.espn.com/"), "sports.js must not use blocked site.api.espn.com");
+
+    const sports = require(path.join(SERVICE_DIR, "sports.js"));
+    assert.equal(typeof sports.getEventSummary, "function");
+    assert.equal(typeof sports.loadSportsDiskCache, "function");
+
+    const matched = sports.matchChannelsForEvent(
+      { broadcasts: ["Liga 1 Max", "ESPN Extra", "Disney+"] },
+      [
+        { channelCode: "c1", name: "Liga 1 Max HD", source: "magis" },
+        { channelCode: "c2", name: "ESPN Extra HD", source: "magis" },
+        { channelCode: "c3", name: "ESPN Premium", source: "magis" },
+        { channelCode: "c4", name: "ESPN 2 HD", source: "magis" },
+        { channelCode: "c5", name: "ESPN 3 HD", source: "magis" }
+      ]
+    );
+    assert.equal(matched.length, 4, "matchChannelsForEvent should return up to 4 matched channels");
+  });
+
+  it("sports.getEventSummary fetches real ESPN soccer match summary", async () => {
+    const sports = require(path.join(SERVICE_DIR, "sports.js"));
+    const res = await sports.getSportsEvents({ sport: "soccer" });
+    if (res.events && res.events.length > 0) {
+      const sum = await sports.getEventSummary(res.events[0].id, "soccer");
+      assert.equal(sum.eventId, res.events[0].id);
+      assert.equal(sum.sport, "soccer");
+      assert.ok(Array.isArray(sum.teams));
+      assert.ok(Array.isArray(sum.keyEvents));
+      assert.ok(Array.isArray(sum.broadcasts));
+    }
+  });
+
+  it("service/index.js exposes prefetchVod and sportsEventDetail", () => {
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    assert.ok(idxSrc.includes('if("prefetchVod"===a)'), "index.js must handle /prefetchVod");
+    assert.ok(idxSrc.includes('service.register("sportsEventDetail"'), "index.js must register sportsEventDetail");
+  });
+
+  it("desktop-media.js prefers AVC <=1088p, classifies errors, and never forces currentLevel in MANIFEST_PARSED", () => {
+    const dmSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
+    assert.ok(dmSrc.includes("function isHevcLevel("), "desktop-media must detect HEVC levels");
+    assert.ok(dmSrc.includes("function classifyPlaybackError("), "desktop-media must classify HLS errors");
+    assert.ok(dmSrc.includes("hls.autoLevelCapping = best;"), "MANIFEST_PARSED must cap autoLevelCapping away from >1088p/HEVC");
+    const mpIdx = dmSrc.indexOf("MANIFEST_PARSED");
+    const mpBlock = dmSrc.slice(mpIdx, mpIdx + 900);
+    assert.ok(!/hls\.currentLevel\s*=/.test(mpBlock), "MANIFEST_PARSED must NEVER force hls.currentLevel");
+
+    const vm = require("vm");
+    const win = { XUPERTV_API: {}, CustomEvent: function () {}, dispatchEvent: function () {} };
+    vm.runInNewContext(dmSrc, { window: win, document: {}, WeakMap: WeakMap, Date: Date, Math: Math, Number: Number, String: String, Array: Array, Object: Object, CustomEvent: win.CustomEvent, setInterval: setInterval, clearInterval: clearInterval, setTimeout: setTimeout, clearTimeout: clearTimeout });
+    const dm = win.XuperDesktopMedia;
+    assert.equal(dm.pickHighestVideoLevel({
+      levels: [
+        { width: 3840, height: 2160, bitrate: 12000000, videoCodec: "hvc1.1.6.L150" },
+        { width: 1920, height: 1080, bitrate: 6000000, videoCodec: "hvc1.1.6.L120" },
+        { width: 1920, height: 1080, bitrate: 4500000, videoCodec: "avc1.640028" },
+        { width: 1280, height: 720, bitrate: 2500000, videoCodec: "avc1.4d401f" }
+      ]
+    }), 2, "must prefer AVC 1080p over HEVC 1080p and 4K");
+    assert.equal(dm.classifyPlaybackError({ details: "bufferAddCodecError", fatal: true }).category, "codec");
+    assert.equal(dm.classifyPlaybackError({ response: { code: 403 }, fatal: true }).category, "auth");
+    assert.equal(dm.classifyPlaybackError({ type: "networkError", response: { code: 502 }, fatal: true }).category, "network");
+    assert.equal(dm.classifyPlaybackError({ details: "bufferStalledError", fatal: false }).category, "media");
+  });
+
+  it("app.js, desktop-controls.js & CSS include previousChannel, next-ep prefetch, date pills & match detail modal", () => {
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.ok(appJs.includes("lastChannel:-1,"), "ee state must track lastChannel");
+    assert.ok(appJs.includes("previousChannel:function(){"), "window.__xuper must expose previousChannel");
+    assert.ok(appJs.includes('U("prefetchVod",{contentId:_nx.id'), "Fe.onplaying must proactively prefetch next episode");
+
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    assert.ok(ctrlSrc.includes('prevChBtn.id = "dpb-prev-channel"'), "player bar must include previous channel button");
+    assert.ok(ctrlSrc.includes('key === "b"'), "keyboard shortcut B must recall previous channel");
+    assert.ok(ctrlSrc.includes('id="dsports-date-pills"'), "Deportivos hub must include Ayer/Hoy/Mañana date pills");
+    assert.ok(ctrlSrc.includes('id="dsports-detail-modal"'), "Deportivos hub must include match detail modal");
+    assert.ok(ctrlSrc.includes('callService("sportsEventDetail"'), "match detail modal must query sportsEventDetail");
+
+    const cssSrc = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
+    assert.ok(cssSrc.includes(".dsports-detail-modal"), "CSS must style match detail modal");
+    assert.ok(cssSrc.includes(".dpb-prev-channel"), "CSS must style previous channel button");
   });
 });

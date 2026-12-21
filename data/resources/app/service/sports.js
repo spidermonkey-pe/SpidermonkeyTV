@@ -3,6 +3,7 @@
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 let liveFallback = null;
 try { liveFallback = require("./live-fallback"); } catch (_) {}
@@ -40,8 +41,14 @@ const MAGIS_SPORTS_CATS = [
 const DEAD_HOST_RE = /(?:108\.175\.13\.7|status-video\/expired|joy\.nx-pc\.edge-apps\.net|yaskar661\.workers\.dev|92\.118\.39\.47|aynaott\.com)/i;
 
 const SPORTS_CACHE_TTL_MS = 90 * 1000;
+const SPORTS_SUMMARY_TTL_MS = 45 * 1000;
+const SPORTS_DISK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const SPORTS_USERDATA_DIR = process.env.XUPER_USERDATA_DIR || os.tmpdir();
+const SPORTS_CACHE_FILE = path.join(SPORTS_USERDATA_DIR, "sports-cache.json");
 const _eventsCache = new Map();
 const _eventsPromises = new Map();
+const _summaryCache = new Map();
+let _sportsDiskSaveTimer = null;
 let _backupChannelsCache = null;
 let _verifiedDirectCache = null;
 let _verifiedDirectAt = 0;
@@ -57,16 +64,28 @@ const LATAM_PRIORITY_RE = /espn\s*(?:premium|deportes|[1-7])|tyc\s*sports|tnt\s*
 
 const BROADCAST_ALIASES = [
   { re: /espn\s*premium/i, terms: ["espn premium", "espn"] },
+  { re: /espn\s*extra/i, terms: ["espn extra", "espn"] },
   { re: /espn\s*deportes/i, terms: ["espn deportes", "espn"] },
   { re: /espn\s*\+|espn\s*plus/i, terms: ["espn", "espn 2", "espn 3"] },
   { re: /espn\s*([2-7])/i, fn: m => ["espn " + m[1], "espn" + m[1], "espn"] },
   { re: /espn/i, terms: ["espn"] },
+  { re: /fox\s*one/i, terms: ["fox one", "fox sports", "fox"] },
   { re: /fox\s*deportes/i, terms: ["fox deportes", "fox sports", "fox"] },
   { re: /fox\s*sports|fs1|fs2|\bfox\b/i, terms: ["fox sports", "fox deportes", "fox"] },
   { re: /tnt\s*sports|\btnt\b/i, terms: ["tnt sports", "tnt"] },
   { re: /win\s*sports/i, terms: ["win sports+", "win sports"] },
-  { re: /tyc/i, terms: ["tyc sports", "tyc"] },
+  { re: /tyc\s*sports|\btyc\b/i, terms: ["tyc sports", "tyc"] },
   { re: /dsports|directv/i, terms: ["dsports", "directv sports", "directv"] },
+  { re: /liga\s*1\s*max/i, terms: ["liga 1 max", "liga1 max", "liga 1"] },
+  { re: /liga\s*1/i, terms: ["liga 1 max", "liga 1"] },
+  { re: /disney\+|star\+/i, terms: ["espn premium", "espn", "espn 2"] },
+  { re: /apple\s*tv/i, terms: ["apple tv", "mls", "espn"] },
+  { re: /tigo\s*sports/i, terms: ["tigo sports", "tigo"] },
+  { re: /azteca\s*deportes/i, terms: ["azteca deportes", "azteca"] },
+  { re: /caracol/i, terms: ["caracol", "gol caracol"] },
+  { re: /\brcn\b/i, terms: ["rcn"] },
+  { re: /\bvtv\b/i, terms: ["vtv+", "vtv"] },
+  { re: /\bcdf\b/i, terms: ["tnt sports", "cdf"] },
   { re: /tudn|univision|unimas/i, terms: ["tudn", "univision"] },
   { re: /universo/i, terms: ["universo", "telemundo"] },
   { re: /dazn/i, terms: ["dazn 1", "dazn"] },
@@ -87,6 +106,59 @@ const BROADCAST_ALIASES = [
   { re: /nbc/i, terms: ["nbc sports", "nbc"] },
   { re: /abc/i, terms: ["abc"] }
 ];
+
+function sanitizeDateKey(raw) {
+  const s = String(raw || "").trim();
+  return /^\d{8}$/.test(s) ? s : "";
+}
+
+function loadSportsDiskCache() {
+  try {
+    if (!fs.existsSync(SPORTS_CACHE_FILE)) return false;
+    const raw = JSON.parse(fs.readFileSync(SPORTS_CACHE_FILE, "utf8"));
+    if (!raw || (Date.now() - (Number(raw.savedAt) || 0)) > SPORTS_DISK_MAX_AGE_MS) return false;
+    if (raw.events && typeof raw.events === "object") {
+      for (const k of Object.keys(raw.events)) {
+        const entry = raw.events[k];
+        if (entry && Array.isArray(entry.events) && !_eventsCache.has(k)) {
+          _eventsCache.set(k, { at: Number(entry.at) || 0, events: entry.events });
+        }
+      }
+    }
+    if (Array.isArray(raw.channels) && raw.channels.length && !_mergedChannelsCache) {
+      _mergedChannelsCache = raw.channels;
+      _mergedChannelsAt = Number(raw.channelsAt) || 0;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function scheduleSportsDiskSave() {
+  if (_sportsDiskSaveTimer) return;
+  _sportsDiskSaveTimer = setTimeout(() => {
+    _sportsDiskSaveTimer = null;
+    try {
+      const eventsObj = {};
+      for (const [k, v] of _eventsCache.entries()) {
+        if (v && Array.isArray(v.events)) {
+          eventsObj[k] = { at: v.at || 0, events: v.events.slice(0, 180) };
+        }
+      }
+      const payload = {
+        savedAt: Date.now(),
+        events: eventsObj,
+        channels: Array.isArray(_mergedChannelsCache) ? _mergedChannelsCache.slice(0, 260) : [],
+        channelsAt: _mergedChannelsAt || 0
+      };
+      const tmp = SPORTS_CACHE_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
+      fs.renameSync(tmp, SPORTS_CACHE_FILE);
+    } catch (_) {}
+  }, 1200);
+  if (_sportsDiskSaveTimer.unref) _sportsDiskSaveTimer.unref();
+}
 
 function fetchJson(url, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -365,6 +437,7 @@ function loadExtraMagisSportsInBg(coreChs) {
       if (combined.length) {
         _mergedChannelsCache = mergeChannelLists(combined, directBase);
         _mergedChannelsAt = Date.now();
+        scheduleSportsDiskSave();
       }
       return combined;
     })
@@ -561,6 +634,7 @@ function triggerBackgroundVerify(candidates, forceRefresh) {
           : ((_mergedChannelsCache || []).filter(c => c && c.source === "magis"));
         _mergedChannelsCache = mergeChannelLists(magisBase, alive);
         _mergedChannelsAt = Date.now();
+        scheduleSportsDiskSave();
       }
       return alive;
     })
@@ -612,6 +686,7 @@ async function getAllMergedSportsChannels(forceRefresh, skipVerify) {
     if (!skipVerify) {
       _mergedChannelsCache = merged;
       _mergedChannelsAt = magisChs.length > 0 ? Date.now() : (Date.now() - 4 * 60 * 1000);
+      if (merged.length) scheduleSportsDiskSave();
     }
     return merged;
   })();
@@ -679,7 +754,7 @@ function matchChannelsForEvent(event, channels) {
             category: ch.category || "Deportes",
             source: ch.source || "iptv"
           });
-          if (matched.length >= 3) return matched;
+          if (matched.length >= 4) return matched;
         }
       }
     }
@@ -687,35 +762,126 @@ function matchChannelsForEvent(event, channels) {
   return matched;
 }
 
-function refreshSportEventsBg(sportMeta) {
-  if (_eventsPromises.has(sportMeta.id)) return _eventsPromises.get(sportMeta.id);
-  const url = "https://site.web.api.espn.com/apis/site/v2/sports/" + sportMeta.path + "/scoreboard";
+function refreshSportEventsBg(sportMeta, dateKey) {
+  const cleanDate = sanitizeDateKey(dateKey);
+  const cacheKey = sportMeta.id + ":" + (cleanDate || "today");
+  if (_eventsPromises.has(cacheKey)) return _eventsPromises.get(cacheKey);
+  const url = "https://site.web.api.espn.com/apis/site/v2/sports/" + sportMeta.path + "/scoreboard?limit=1000" + (cleanDate ? ("&dates=" + cleanDate) : "");
   const p = fetchJson(url, 7000)
     .then(json => {
       const events = normalizeEspnPayload(sportMeta, json);
-      _eventsCache.set(sportMeta.id, { at: Date.now(), events });
+      _eventsCache.set(cacheKey, { at: Date.now(), events });
+      scheduleSportsDiskSave();
       return events;
     })
     .catch(() => {
-      const prev = _eventsCache.get(sportMeta.id);
+      const prev = _eventsCache.get(cacheKey);
       return prev ? prev.events : [];
     })
-    .finally(() => { _eventsPromises.delete(sportMeta.id); });
-  _eventsPromises.set(sportMeta.id, p);
+    .finally(() => { _eventsPromises.delete(cacheKey); });
+  _eventsPromises.set(cacheKey, p);
   return p;
 }
 
-async function fetchSportEvents(sportMeta, forceRefresh) {
+async function fetchSportEvents(sportMeta, forceRefresh, dateKey) {
+  const cleanDate = sanitizeDateKey(dateKey);
+  const cacheKey = sportMeta.id + ":" + (cleanDate || "today");
   const now = Date.now();
-  const cached = _eventsCache.get(sportMeta.id);
+  const cached = _eventsCache.get(cacheKey);
   if (!forceRefresh && cached) {
     if ((now - cached.at) >= SPORTS_CACHE_TTL_MS) {
       // Stale-while-revalidate: responder al instante con lo último en caché
-      refreshSportEventsBg(sportMeta);
+      refreshSportEventsBg(sportMeta, cleanDate);
     }
     return cached.events;
   }
-  return refreshSportEventsBg(sportMeta);
+  return refreshSportEventsBg(sportMeta, cleanDate);
+}
+
+async function getEventSummary(eventId, sportId) {
+  const evId = String(eventId || "").trim();
+  if (!evId) throw new Error("Falta eventId");
+  const reqSport = String(sportId || "soccer").trim().toLowerCase();
+  const sportMeta = SPORT_CATALOG.find(s => s.id === reqSport) || SPORT_CATALOG[0];
+  const cacheKey = sportMeta.id + ":" + evId;
+  const cached = _summaryCache.get(cacheKey);
+  if (cached && (Date.now() - cached.at) < SPORTS_SUMMARY_TTL_MS) {
+    return cached.data;
+  }
+  const url = "https://site.web.api.espn.com/apis/site/v2/sports/" + sportMeta.path + "/summary?event=" + encodeURIComponent(evId);
+  const json = await fetchJson(url, 7000);
+  const headerComp = json && json.header && Array.isArray(json.header.competitions) ? json.header.competitions[0] : null;
+  const venueObj = (json && json.gameInfo && json.gameInfo.venue) || (headerComp && headerComp.venue) || null;
+  const venue = venueObj ? [venueObj.fullName, venueObj.address && venueObj.address.city].filter(Boolean).join(" · ") : "";
+  const attendance = json && json.gameInfo && json.gameInfo.attendance ? Number(json.gameInfo.attendance) : 0;
+  const statusType = headerComp && headerComp.status && headerComp.status.type || {};
+  const status = String(statusType.shortDetail || statusType.detail || statusType.description || "").trim();
+
+  const teamStatsList = (json && json.boxscore && Array.isArray(json.boxscore.teams)) ? json.boxscore.teams : [];
+  const teams = teamStatsList.map(t => {
+    const team = t && t.team || {};
+    const stats = Array.isArray(t && t.statistics) ? t.statistics.slice(0, 10).map(st => ({
+      name: String(st && st.name || ""),
+      label: String(st && (st.label || st.abbreviation || st.name) || ""),
+      value: String(st && st.displayValue != null ? st.displayValue : "")
+    })) : [];
+    return {
+      name: String(team.displayName || team.shortDisplayName || team.name || ""),
+      abbreviation: String(team.abbreviation || ""),
+      logo: String(team.logo || (Array.isArray(team.logos) && team.logos[0] && team.logos[0].href) || ""),
+      homeAway: String(t && t.homeAway || ""),
+      statistics: stats
+    };
+  });
+
+  const rawEvents = Array.isArray(json && json.keyEvents) ? json.keyEvents : [];
+  const keyEvents = rawEvents.slice(0, 20).map(ke => ({
+    clock: String(ke && ke.clock && ke.clock.displayValue || ""),
+    type: String(ke && ke.type && (ke.type.text || ke.type.type) || ""),
+    text: String(ke && (ke.shortText || ke.text) || ""),
+    team: String(ke && ke.team && (ke.team.abbreviation || ke.team.displayName) || "")
+  })).filter(ke => ke.text || ke.type);
+
+  const rosters = Array.isArray(json && json.rosters) ? json.rosters : [];
+  const formations = rosters.map(r => ({
+    team: String(r && r.team && (r.team.displayName || r.team.abbreviation) || ""),
+    homeAway: String(r && r.homeAway || ""),
+    formation: String(r && r.formation || "")
+  })).filter(f => f.formation);
+
+  const broadcasts = [];
+  const seenB = new Set();
+  const pushB = v => {
+    const s = String(v || "").trim();
+    if (!s || seenB.has(s.toLowerCase())) return;
+    seenB.add(s.toLowerCase());
+    broadcasts.push(s);
+  };
+  if (Array.isArray(json && json.broadcasts)) {
+    for (const b of json.broadcasts) {
+      if (b && b.media && b.media.shortName) pushB(b.media.shortName);
+      if (Array.isArray(b && b.names)) b.names.forEach(pushB);
+    }
+  }
+  if (headerComp) extractBroadcasts(headerComp).forEach(pushB);
+
+  const data = {
+    eventId: evId,
+    sport: sportMeta.id,
+    venue,
+    attendance,
+    status,
+    teams,
+    keyEvents,
+    formations,
+    broadcasts: broadcasts.slice(0, 8)
+  };
+  _summaryCache.set(cacheKey, { at: Date.now(), data });
+  if (_summaryCache.size > 60) {
+    const oldest = _summaryCache.keys().next().value;
+    if (oldest) _summaryCache.delete(oldest);
+  }
+  return data;
 }
 
 function warmCache() {
@@ -728,6 +894,7 @@ function warmCache() {
 async function getSportsEvents(opts) {
   const options = opts || {};
   const reqSport = String(options.sport || "all").trim().toLowerCase();
+  const dateKey = sanitizeDateKey(options.date || options.dates);
   const forceRefresh = !!options.forceRefresh;
   const targets = reqSport && reqSport !== "all"
     ? SPORT_CATALOG.filter(s => s.id === reqSport)
@@ -735,7 +902,7 @@ async function getSportsEvents(opts) {
   const activeTargets = targets.length ? targets : SPORT_CATALOG;
 
   const [eventBuckets, channels] = await Promise.all([
-    Promise.all(activeTargets.map(s => fetchSportEvents(s, forceRefresh))),
+    Promise.all(activeTargets.map(s => fetchSportEvents(s, forceRefresh, dateKey))),
     getAllMergedSportsChannels(forceRefresh)
   ]);
 
@@ -768,20 +935,26 @@ async function getSportsEvents(opts) {
     counts: { all: events.length, live, upcoming, finished },
     sports: SPORT_CATALOG,
     channelsCount: channels.length,
+    date: dateKey || "",
     updatedAt: Date.now()
   };
 }
+
+loadSportsDiskCache();
 
 module.exports = {
   SPORT_CATALOG,
   MAGIS_SPORTS_CATS,
   DEAD_HOST_RE,
+  BROADCAST_ALIASES,
   normalizeEspnPayload,
   loadBackupSportsChannels,
+  loadSportsDiskCache,
   probeDirectChannel,
   verifyDirectChannels,
   matchChannelsForEvent,
   getSportsChannels,
   getSportsEvents,
+  getEventSummary,
   warmCache
 };
