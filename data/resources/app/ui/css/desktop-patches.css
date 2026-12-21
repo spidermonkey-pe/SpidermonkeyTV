@@ -1338,6 +1338,16 @@ button,
   border-color: #ff6b74;
   color: #ffffff;
 }
+.dpb-series-only {
+  background: rgba(15, 23, 42, 0.82);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #e0f2fe;
+}
+.dpb-series-only:hover {
+  background: rgba(0, 114, 210, 0.42);
+  border-color: #38bdf8;
+  color: #ffffff;
+}
 .dpb-time {
   color: #e5e7eb;
   font: 700 16px/1 "Segoe UI", Arial, sans-serif;

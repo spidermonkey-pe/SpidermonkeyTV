@@ -265,6 +265,7 @@
     if (autoCodecTimer) { clearTimeout(autoCodecTimer); autoCodecTimer = null; }
   }
   function switchVideoCodec(forceH264, isAuto) {
+    if (window.__xuper && window.__xuper.state && window.__xuper.state.episodeSwitchTimer) return;
     var v = document.getElementById("player-video");
     if (!v) return;
     var pb = playback();
@@ -361,6 +362,7 @@
   }
   function armAutoCodecFallback() {
     clearAutoCodecTimer();
+    if (window.__xuper && window.__xuper.state && window.__xuper.state.episodeSwitchTimer) return;
     var v = document.getElementById("player-video");
     if (!v || !playerIsActive()) return;
     var cur = String(v.__xtRawSrc || v.src || "");
@@ -466,6 +468,8 @@
       '<button type="button" class="dpb-btn" id="dpb-back" title="Retroceder 10s (←)">↺ -10s</button>' +
       '<button type="button" class="dpb-btn dpb-play" id="dpb-play" title="Pausa / Reproducir (Espacio)">❚❚</button>' +
       '<button type="button" class="dpb-btn" id="dpb-fwd" title="Adelantar 10s (→)">+10s ↻</button>' +
+      '<button type="button" class="dpb-btn dpb-series-only" id="dpb-episodes" title="Elegir capítulo">📺 Capítulos</button>' +
+      '<button type="button" class="dpb-btn dpb-series-only" id="dpb-next-ep" title="Siguiente capítulo">⏭ Sig. cap.</button>' +
       '<button type="button" class="dpb-btn dpb-subs" id="dpb-subs" title="Subtítulos en español (CC)">CC Español</button>' +
       '<div class="dpb-speed-wrap" id="dpb-speed-wrap">' +
         '<button type="button" class="dpb-btn dpb-speed" id="dpb-speed" title="Elegir velocidad de reproducción ([ / ])">⚡ 1× ▾</button>' +
@@ -582,6 +586,8 @@
     var backBtn = document.getElementById("dpb-back");
     var playBtn = document.getElementById("dpb-play");
     var fwdBtn = document.getElementById("dpb-fwd");
+    var epsBtn = document.getElementById("dpb-episodes");
+    var nextEpBtn = document.getElementById("dpb-next-ep");
     var subsBtn = document.getElementById("dpb-subs");
     var speedBtn = document.getElementById("dpb-speed");
     var speedMenu = document.getElementById("dpb-speed-menu");
@@ -929,6 +935,11 @@
       for (var li = 0; li < liveOnlyEls.length; li++) {
         liveOnlyEls[li].style.display = isLiveMode ? "" : "none";
       }
+      var hasSeriesEps = !isLiveMode && !customPlayerActive && !!(window.__xuper && typeof window.__xuper.hasEpisodes === "function" && window.__xuper.hasEpisodes());
+      var seriesOnlyEls = screenPlayer.querySelectorAll(".dpb-series-only");
+      for (var si = 0; si < seriesOnlyEls.length; si++) {
+        seriesOnlyEls[si].style.display = hasSeriesEps ? "" : "none";
+      }
       playBtn.textContent = video.paused ? "▶" : "❚❚";
       var volIcon = (video.muted || video.volume === 0) ? "🔇" : (video.volume < 0.5 ? "🔉" : "🔊");
       muteBtn.textContent = volIcon;
@@ -1202,6 +1213,22 @@
       ev.stopPropagation();
       seekByDelta(10);
     });
+    if (epsBtn) {
+      epsBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        if (window.__xuper && typeof window.__xuper.openEpisodes === "function") {
+          window.__xuper.openEpisodes();
+        }
+      });
+    }
+    if (nextEpBtn) {
+      nextEpBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        if (window.__xuper && typeof window.__xuper.nextEpisode === "function") {
+          window.__xuper.nextEpisode();
+        }
+      });
+    }
     function toggleVodPlayPause() {
       var wasPaused = video.paused;
       if (!isSeekableVod()) {
@@ -1825,7 +1852,8 @@
       openCatalog();
     };
 
-    function playCatalogItem(contentId, title, poster) {
+    function playCatalogItem(contentId, title, poster, extra) {
+      extra = extra || {};
       var screenPlayer = document.getElementById("screen-player");
       var video = document.getElementById("player-video");
       var statusEl = document.getElementById("player-status");
@@ -1856,7 +1884,11 @@
         statusEl.classList.add("is-active");
       }
 
-      fetch(svcBase + "/resolve?contentId=" + encodeURIComponent(contentId) + "&title=" + encodeURIComponent(title || ""))
+      var resolveQs = "contentId=" + encodeURIComponent(contentId) + "&title=" + encodeURIComponent(title || "");
+      if (extra.season) resolveQs += "&season=" + encodeURIComponent(extra.season);
+      if (extra.episodeNumber) resolveQs += "&episodeNumber=" + encodeURIComponent(extra.episodeNumber);
+      if (extra.seriesTitle) resolveQs += "&seriesTitle=" + encodeURIComponent(extra.seriesTitle);
+      fetch(svcBase + "/resolve?" + resolveQs)
         .then(function (r) { return r.json(); })
         .then(function (res) {
           if (!customPlayerActive) return;
@@ -1960,7 +1992,11 @@
                 '<span class="dcat-ep-name">' + (ep.title || ("Episodio " + ep.number)).replace(/</g, "&lt;") + '</span>' +
                 (ep.duration ? '<span class="dcat-ep-dur">' + ep.duration + '</span>' : '');
               card.addEventListener("click", function () {
-                playCatalogItem(ep.id, (item.title || "") + " - T" + seasonNum + "E" + ep.number, item.poster);
+                playCatalogItem(ep.id, (item.title || "") + " - T" + seasonNum + "E" + ep.number, item.poster, {
+                  season: seasonNum,
+                  episodeNumber: ep.number,
+                  seriesTitle: item.title || ""
+                });
               });
               epList.appendChild(card);
             });

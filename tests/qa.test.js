@@ -1184,7 +1184,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.6");
+    assert.equal(pkg.pcVersion, "3.1.7");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1192,7 +1192,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.6");
+    assert.equal(res.currentVersion, "3.1.7");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -2168,5 +2168,146 @@ describe("v3.1.6 fast channel zapping & instant catalog caches", () => {
     assert.ok(appJs.includes("pageSize:150"), "Xa() must fetch live channels in 1 batch of 150");
     assert.ok(appJs.includes("t?r():vs=setTimeout(r,45)"), "Hs() zap debounce must be tightened to 45ms");
     assert.ok(appJs.includes("__xtAdjPrefetchTimer"), "live playback must pre-resolve adjacent CH+1/CH-1 channels");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. v3.1.7 VisionQuest/HEVC auto-H264 & series episode switching fixes
+// ---------------------------------------------------------------------------
+describe("v3.1.7 VisionQuest/HEVC auto-H264 & series episode switching fixes", () => {
+  it("ffmpeg-relay auto-transcodes HEVC VOD, uses optional audio map & -err_detect ignore_err, magis fixes backupUrls, and proxy hedges initial VOD GET", () => {
+    const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
+    assert.ok(relaySrc.includes('"-err_detect","ignore_err"'), "ffmpeg-relay must include -err_detect ignore_err");
+    assert.ok(relaySrc.includes("audioMap(r,!0),\"-c\",\"copy\""), "ffmpeg-relay copy branch must make secondary audio tracks optional (?)");
+    assert.ok(relaySrc.includes('!!o.hevc&&"1"!==String(r.query.copyhevc||"")&&"ts"!==a'), "ffmpeg-relay must auto-transcode HEVC VOD streams to H.264 fMP4");
+
+    const magisSrc = fs.readFileSync(path.join(SERVICE_DIR, "magis.js"), "utf8");
+    assert.ok(magisSrc.includes("E<u.length;E++"), "magis.resolve must iterate backup CDNs using u.length (not n.length)");
+    assert.equal(magisSrc.includes("E<n.length;E++"), false, "old n.length backupUrls typo must be gone");
+
+    const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
+    assert.ok(proxySrc.includes('var canHedgeVodRange = !!(!r.isLive && !r.isHlsChild && "GET" === e.method);'), "proxy.js must hedge initial VOD GET requests without Range header");
+
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    assert.ok(idxSrc.includes("function rescueMzWithMagis("), "service/index must rescue MovieZone failures via Magis");
+  });
+
+  it("VisionQuest T1 Ep1 & Ep2 resolve distinctly, auto-transcode HEVC->H264 fMP4 without ?h264=1, and MovieZone VisionQuest rescues to Ep2", async () => {
+    const { spawn } = require("child_process");
+    const svcPort = 18927;
+    const relPort = 18794;
+    const childScript = `
+      process.env.XUPER_SKIP_WARM = "1";
+      process.env.XUPER_SERVICE_PORT = "${svcPort}";
+      process.env.XUPER_RELAY_PORT = "${relPort}";
+      process.env.XUPER_FFMPEG_PATH = ${JSON.stringify(require(path.join(APP_DIR, "node_modules", "ffmpeg-static")))};
+      require(${JSON.stringify(path.join(SERVICE_DIR, "index.js"))});
+    `;
+    const child = spawn(process.execPath, ["-e", childScript], { stdio: ["ignore", "pipe", "pipe"] });
+    const waitReady = async () => {
+      const t0 = Date.now();
+      while (Date.now() - t0 < 8000) {
+        try {
+          const r = await httpGetBuffer(`http://127.0.0.1:${svcPort}/ping?q=%7B%7D`);
+          if (r.status === 200) return;
+        } catch (_) {}
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new Error("isolated service did not start");
+    };
+    const getJson = async (p) => {
+      const r = await httpGetBuffer(`http://127.0.0.1:${svcPort}${p}`);
+      return { status: r.status, data: JSON.parse(r.body.toString("utf8")) };
+    };
+    const readHead = (u, maxBytes) => new Promise((res) => {
+      const t0 = Date.now();
+      let bytes = 0;
+      const chunks = [];
+      const req = http.get(u, { timeout: 15000 }, (resp) => {
+        const ttfb = Date.now() - t0;
+        resp.on("data", (c) => {
+          bytes += c.length;
+          if (chunks.length < 16) chunks.push(c);
+          if (bytes >= maxBytes) { req.destroy(); res({ status: resp.statusCode, ttfb, bytes, body: Buffer.concat(chunks) }); }
+        });
+        resp.on("end", () => res({ status: resp.statusCode, ttfb, bytes, body: Buffer.concat(chunks) }));
+        resp.on("error", () => res({ status: resp.statusCode, ttfb, bytes, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", (e) => res({ status: 0, err: e.message, bytes, body: Buffer.concat(chunks) }));
+      req.on("timeout", () => { req.destroy(); res({ status: 0, err: "timeout", bytes, body: Buffer.concat(chunks) }); });
+    });
+
+    try {
+      await waitReady();
+      const det = await getJson("/detail?contentId=75020264DFCF496DB519C1DCF99D9A3E");
+      assert.equal(det.status, 200);
+      assert.ok(det.data.episodes && det.data.episodes.length >= 2, "VisionQuest T1 must have episodes");
+      const ep1 = det.data.episodes[0];
+      const ep2 = det.data.episodes[1];
+      assert.notEqual(ep1.id, ep2.id);
+
+      const q1 = encodeURIComponent(JSON.stringify({ contentId: ep1.id, seriesContentId: det.data.item.id, episodeNumber: 1, title: det.data.item.title, playbackMode: "smooth", forceRelay: true, container: "mp4", quality: "1080", hevc: true, audioTrack: 1, audioPreference: "es-lat" }));
+      const q2 = encodeURIComponent(JSON.stringify({ contentId: ep2.id, seriesContentId: det.data.item.id, episodeNumber: 2, title: det.data.item.title, playbackMode: "smooth", forceRelay: true, container: "mp4", quality: "1080", hevc: true, audioTrack: 1, audioPreference: "es-lat" }));
+      const r1 = await getJson(`/resolveSmooth?q=${q1}`);
+      const r2 = await getJson(`/resolveSmooth?q=${q2}`);
+      assert.equal(r1.data.returnValue, true);
+      assert.equal(r2.data.returnValue, true);
+      assert.notEqual(r1.data.url, r2.data.url, "Ep1 and Ep2 must resolve to distinct media URLs");
+      assert.match(r1.data.proxyPath, new RegExp(`:${relPort}/s/`));
+      assert.match(r2.data.proxyPath, new RegExp(`:${relPort}/s/`));
+
+      // Stream WITHOUT ?h264=1 — relay must auto-transcode HEVC->H.264 fMP4 cleanly!
+      const s1 = await readHead(`${r1.data.proxyPath}?a=1`, 32768);
+      assert.equal(s1.status, 200, `Ep1 relay failed: ${s1.err || s1.status}`);
+      assert.ok(s1.body.slice(0, 64).includes(Buffer.from("ftyp")), "Ep1 auto-transcoded stream must start with ftyp fMP4 box");
+      assert.ok(s1.bytes >= 16384, `Ep1 expected >=16KB fMP4, got ${s1.bytes}`);
+
+      const s2 = await readHead(`${r2.data.proxyPath}?a=1`, 32768);
+      assert.equal(s2.status, 200, `Ep2 relay failed: ${s2.err || s2.status}`);
+      assert.ok(s2.body.slice(0, 64).includes(Buffer.from("ftyp")), "Ep2 auto-transcoded stream must start with ftyp fMP4 box");
+
+      // MovieZone rescue for VisionQuest Ep2
+      const mzRes = await getJson(`/resolve?contentId=mz_ep_92809&season=1&episodeNumber=2&seriesTitle=${encodeURIComponent("VisionQuest (2026)")}&title=${encodeURIComponent("VisionQuest (2026) - T1E2")}`);
+      assert.equal(mzRes.data.returnValue, true, `MovieZone rescue failed: ${mzRes.data.errorText || ""}`);
+      assert.equal(mzRes.data.url, r2.data.url, "MovieZone rescue for VisionQuest T1E2 must resolve to Magis Ep2 URL");
+    } finally {
+      try { child.kill("SIGKILL"); } catch (_) {}
+    }
+  });
+
+  it("app.js, desktop-controls.js, and desktop-video-intercept.js fix episode reset, season sync, and HEVC fallback races", () => {
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    // G() deduplicates seasons & includes current e.id
+    assert.ok(appJs.includes("var _hasSelf=!1;"), "G() must ensure active season e.id is present in e.seasons");
+    // Xi() guards active playback and clears Wi
+    assert.ok(appJs.includes('if("player"===ee.screen&&ee.playerItem===e&&ee.playerEpisode)return;'), "Xi() must not overwrite active playerEpisode");
+    assert.ok(appJs.includes("if(fromWi)Wi=null;"), "Xi() must clear Wi after consuming it");
+    // Bo() & ds() call ns() before overwriting ee.playerEpisode and set skipHistoryResume
+    assert.ok(appJs.includes("function Bo(e,t){if(e&&t){ns(),ee.playerItem=e,ee.playerEpisode=t,ee.detailEpisode=t"), "Bo() must call ns() before updating playerEpisode");
+    assert.ok(appJs.includes("ee.skipHistoryResume=!0"), "switching episodes must set skipHistoryResume");
+    assert.ok(appJs.includes("if(ee.skipHistoryResume)ee.skipHistoryResume=!1;"), "cs() must honor skipHistoryResume");
+    // Ro() respects ee.browserSeason when episodeBrowserOpen and guards seasonId ownership
+    assert.ok(appJs.includes("var r=ee.episodeBrowserOpen?(ee.browserSeason||0):"), "Ro() must use ee.browserSeason when episode browser is open");
+    assert.ok(appJs.includes("ownsEp&&i.id&&(t.seasonId=i.id)"), "Ro() must only update seasonId if season owns selected episode");
+    // us() sets ee.detailEpisode and calls Wo(e)
+    assert.ok(appJs.includes("t&&(ee.playerEpisode=t,ee.detailEpisode=t),e&&(po(e),Wo(e))"), "us() must sync detailEpisode and update highlight");
+    // Mo() focuses selected episode button
+    assert.ok(appJs.includes('Yr.querySelector(".psv-ep-btn.is-selected")||Yr.querySelector(".psv-ep-btn")'), "Mo() must focus the currently playing episode");
+    // Fe.onplay smooth_no_video switches to H.264 instead of reloading same HEVC URL
+    assert.ok(appJs.includes('window.__xtFixVideoActive=!0;return console.log("[xuper-smooth] audio sin video en Modo Fluido, reiniciando en H.264'), "Fe.onplay must enable __xtFixVideoActive");
+    // __xuper exposes series helpers
+    assert.ok(appJs.includes("openEpisodes:function(){Oo()}"), "window.__xuper must expose openEpisodes");
+    assert.ok(appJs.includes("nextEpisode:function(){jo()}"), "window.__xuper must expose nextEpisode");
+    assert.ok(appJs.includes("hasEpisodes:function(){"), "window.__xuper must expose hasEpisodes");
+
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    assert.ok(ctrlSrc.includes('id="dpb-episodes"'), "desktop player bar must include Capítulos button");
+    assert.ok(ctrlSrc.includes('id="dpb-next-ep"'), "desktop player bar must include Sig. cap. button");
+    assert.ok(ctrlSrc.includes("episodeNumber: ep.number"), "openEpisodes must pass episodeNumber to playCatalogItem");
+    assert.ok(ctrlSrc.includes("window.__xuper.state.episodeSwitchTimer"), "codec fallback must wait during episode switch");
+
+    const interceptSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-video-intercept.js"), "utf8");
+    assert.ok(interceptSrc.includes("this.__xtPreFixUrl = \"\";"), "src reset must clear __xtPreFixUrl");
+    assert.ok(interceptSrc.includes("window.__xuperDesktopPlayback = null;"), "src reset must clear __xuperDesktopPlayback");
   });
 });

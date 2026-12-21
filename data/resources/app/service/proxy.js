@@ -820,7 +820,7 @@ function forward(e, t, r, n) {
           t.on("finish", pDone),
           t.on("error", p));
         var canHedgeLive = !!(r.isLive && r.isHlsChild && !/\.m3u8(?:$|[?#])/i.test(String(r.url || "")) && "GET" === e.method && !e.headers.range);
-        var canHedgeVodRange = !!(!r.isLive && !r.isHlsChild && "GET" === e.method && e.headers.range);
+        var canHedgeVodRange = !!(!r.isLive && !r.isHlsChild && "GET" === e.method);
         var canHedge = canHedgeLive || canHedgeVodRange;
         var winnerChosen = !1,
           primaryFailed = !1,

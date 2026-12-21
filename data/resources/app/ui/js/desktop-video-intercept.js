@@ -128,6 +128,8 @@
           var sp = document.getElementById("screen-player");
           if (!sp || !sp.classList.contains("is-active")) window.__xtFixVideoActive = !!window.__xtAutoPreferH264;
           this.__xtPendingUrl = "";
+          this.__xtPreFixUrl = "";
+          window.__xuperDesktopPlayback = null;
           if (window.XuperDesktopMedia) window.XuperDesktopMedia.stop(this);
           return srcDesc.set.call(this, "");
         }
@@ -156,6 +158,8 @@
     if (!this.__xtInternalReset && this instanceof HTMLMediaElement && String(name).toLowerCase() === "src") {
       this.__xtRawSrc = "";
       this.__xtPendingUrl = "";
+      this.__xtPreFixUrl = "";
+      window.__xuperDesktopPlayback = null;
       if (window.XuperDesktopMedia) window.XuperDesktopMedia.stop(this);
     }
     return origRemoveAttr.apply(this, arguments);
