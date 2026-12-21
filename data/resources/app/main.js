@@ -4,6 +4,8 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const http = require("node:http");
+const APP_PKG = require("./package.json");
+const APP_DISPLAY_VERSION = String((APP_PKG && (APP_PKG.pcVersion || APP_PKG.version)) || "3.1.8");
 try {
   if (os.constants && os.constants.priority && typeof os.setPriority === "function") {
     os.setPriority(process.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
@@ -163,6 +165,7 @@ else {
       icon: path.join(__dirname, "build", "icon.ico"),
       webPreferences: {
         preload: path.join(__dirname, "preload.js"),
+        additionalArguments: ["--sm-app-version=" + APP_DISPLAY_VERSION],
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,

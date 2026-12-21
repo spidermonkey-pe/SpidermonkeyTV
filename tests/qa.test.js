@@ -1197,7 +1197,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
     assert.ok(appJs.includes("function Ya(e){return;"), "Ya() dialog opener must return immediately");
-    assert.ok(appJs.includes("Versión portable actualizada (v3.1.0 PC)"));
+    assert.ok(appJs.includes('Qa("Versión actualizada (v"+e+" PC)")'));
   });
 
   it("M3U EXTINF parsers handle quoted commas inside attributes and commas in channel names", () => {
@@ -2419,5 +2419,29 @@ describe("v3.1.8 APK-inspired streaming, caching & sports optimizations", () => 
     const cssSrc = fs.readFileSync(path.join(UI_DIR, "css", "desktop-patches.css"), "utf8");
     assert.ok(cssSrc.includes(".dsports-detail-modal"), "CSS must style match detail modal");
     assert.ok(cssSrc.includes(".dpb-prev-channel"), "CSS must style previous channel button");
+  });
+
+  it("single-source version parity matches executable/portable filename across UI, service, main & preload", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
+    const svcPkg = JSON.parse(fs.readFileSync(path.join(SERVICE_DIR, "package.json"), "utf8"));
+    const mainSrc = fs.readFileSync(path.join(APP_DIR, "main.js"), "utf8");
+    const preloadSrc = fs.readFileSync(path.join(APP_DIR, "preload.js"), "utf8");
+    const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    const ver = pkg.pcVersion;
+
+    assert.equal(pkg.name, "xupertv-3196-pc", "must keep package name for %APPDATA% persistence");
+    assert.equal(pkg.version, ver, "package.json version must match pcVersion");
+    assert.equal(svcPkg.version, ver, "service/package.json version must match pcVersion");
+    assert.ok(mainSrc.includes('additionalArguments: ["--sm-app-version=" + APP_DISPLAY_VERSION]'), "main.js must pass --sm-app-version=");
+    assert.ok(preloadSrc.includes('--sm-app-version='), "preload.js must read --sm-app-version=");
+    assert.ok(!preloadSrc.includes('require("./package.json")'), "sandboxed preload.js must not require local package.json");
+    assert.ok(!preloadSrc.includes('"3.1.96"'), "preload.js must not hardcode legacy 3.1.96");
+    assert.ok(html.includes('<div class="welcome-version">PC EDITION · v' + ver + '</div>'), "index.html .welcome-version must match pcVersion");
+    assert.ok(!html.includes("?v=3.1.97"), "index.html must not contain stale ?v=3.1.97 cache-busters");
+    assert.ok(appJs.includes('var e=(window.xuperDesktopInfo&&window.xuperDesktopInfo.appVersion)||"' + ver + '"'), "app.js must derive displayed version from xuperDesktopInfo.appVersion");
+    assert.ok(appJs.includes('t.textContent="PC EDITION · v"+e'), "app.js must keep PC EDITION · v<ver> label on welcome screen");
+    assert.ok(!appJs.includes('var e="3.1.97"'), "app.js must not hardcode 3.1.97");
+    assert.ok(!appJs.includes("v3.1.0 PC"), "app.js must not show stale v3.1.0 PC toast");
   });
 });

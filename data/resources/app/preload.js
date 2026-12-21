@@ -1,10 +1,13 @@
 "use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
+const verArg = (Array.isArray(process.argv) ? process.argv : []).find(a => typeof a === "string" && a.startsWith("--sm-app-version="));
+const APP_VERSION = (verArg && verArg.slice("--sm-app-version=".length).trim()) || "3.1.8";
+
 contextBridge.exposeInMainWorld("xuperDesktopInfo", Object.freeze({
   platform: "windows",
-  appVersion: "3.1.96",
-  baseXuperVersion: "3.1.96",
+  appVersion: APP_VERSION,
+  baseXuperVersion: APP_VERSION,
   discoverDlnaDevices: () => ipcRenderer.invoke("xuper:dlna:discover"),
   castToDlnaDevice: payload => ipcRenderer.invoke("xuper:dlna:cast", payload),
   stopDlnaCasting: () => ipcRenderer.invoke("xuper:dlna:stop"),
