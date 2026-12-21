@@ -1,6 +1,15 @@
 (function () {
   "use strict";
   var engines = typeof WeakMap === "function" ? new WeakMap() : null;
+  function emitTrace(kind, extra) {
+    try {
+      if (typeof fetch !== "function") return;
+      var svcBase = (window.XUPERTV_API && window.XUPERTV_API.devServiceUrl) || "http://127.0.0.1:8915";
+      var payload = Object.assign({ kind: kind }, extra || {});
+      var p = fetch(svcBase + "/trace?q=" + encodeURIComponent(JSON.stringify(payload)), { method: "GET" });
+      if (p && p.catch) p.catch(function () {});
+    } catch (_) {}
+  }
   function remember(video, engine) {
     if (engines) engines.set(video, engine);
     video.__xuperMediaEngine = engine;
@@ -140,6 +149,7 @@
       function fallbackHlsToLiveTs(copyVideo) {
         if (liveTsFallbackDone || !isLiveStream) return false;
         liveTsFallbackDone = true;
+        emitTrace("live_ts_fallback", { mode: "live", copyVideo: !!copyVideo });
         var svcBase = (window.XUPERTV_API && window.XUPERTV_API.devServiceUrl) || "http://127.0.0.1:8915";
         var tcUrl = svcBase + "/liveTs?src=" + encodeURIComponent(url) + (copyVideo ? "&copyVideo=1" : "");
         load(video, tcUrl, { isHls: false, isLive: true, mime: "video/mp2t", onError: options.onError });
@@ -181,6 +191,7 @@
       function softRecoverHls(force) {
         try {
           var now = Date.now();
+          emitTrace("live_soft_recover", { mode: "live", force: !!force, stuckTicks: stuckTicks });
           if (jumpBufferedGap()) return true;
           var cur = Number(video.currentTime || 0);
           var syncPos = Number(hls.liveSyncPosition);
@@ -289,6 +300,15 @@
       }
       hls.on(window.Hls.Events.ERROR, function (event, data) {
         if (!data) return;
+        if (data.fatal || data.details === "bufferStalledError" || data.details === "bufferAddCodecError") {
+          emitTrace("hls_error", {
+            mode: isLiveStream ? "live" : "vod",
+            fatal: !!data.fatal,
+            type: data.type || "",
+            details: data.details || "",
+            code: data.response && data.response.code || 0
+          });
+        }
         // Auto-cap and skip broken HLS renditions returning HTTP 4xx/5xx (e.g. HTTP 500)
         if (
           data.type === window.Hls.ErrorTypes.NETWORK_ERROR &&
@@ -385,6 +405,7 @@
       });
       hls.attachMedia(video);
       hls.loadSource(url);
+      emitTrace("hls_load", { mode: isLiveStream ? "live" : "vod" });
       video.classList.add("is-active");
       return;
     }
@@ -443,6 +464,7 @@
           if (fallbackToLiveTranscode()) return;
         }
         if (tsIsLive && tsNetRetries < 3 && /NetworkError|HttpStatus|Exception|Timeout/i.test(errStr)) {
+          emitTrace("mpegts_reconnect", { mode: "live", retry: tsNetRetries + 1, detail: String(detail || type || "") });
           if (tsRetryTimer) clearTimeout(tsRetryTimer);
           tsRetryTimer = setTimeout(function () {
             tsRetryTimer = null;

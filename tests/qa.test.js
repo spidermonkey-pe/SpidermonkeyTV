@@ -1184,7 +1184,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.4");
+    assert.equal(pkg.pcVersion, "3.1.5");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1192,7 +1192,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.4");
+    assert.equal(res.currentVersion, "3.1.5");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -2005,5 +2005,115 @@ describe("v3.1.4 turbo buffer, hedged requests & Windows priority", () => {
     assert.ok(proxySrc.includes("LIVE_CACHE_MAX_BYTES = 64 * 1024 * 1024"), "proxy must allocate 64MB RAM ring buffer");
     assert.ok(proxySrc.includes("LIVE_HEDGE_DELAY_MS = 1600"), "proxy must hedge stalled segments after 1.6s");
     assert.ok(proxySrc.includes("LIVE_POLL_INTERVAL_MS = 3500"), "proxy must proactively poll live manifests every 3.5s");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. v3.1.5 Persistent playback tracer, VOD tail cache & -seekable 0 startup
+// ---------------------------------------------------------------------------
+describe("v3.1.5 tracer, VOD tail cache & ffmpeg-relay fast startup", () => {
+  it("service/trace records JSONL events to disk and computes accurate summary metrics", () => {
+    const tr = require(path.join(SERVICE_DIR, "trace.js"));
+    tr.clear();
+    tr.record({ kind: "loadstart", mode: "live", ch: "TNT SPORTS HD" });
+    tr.record({ kind: "first_frame", mode: "live", ttffMs: 420 });
+    tr.record({ kind: "stall_start", mode: "live" });
+    tr.record({ kind: "stall_end", mode: "live", stallMs: 950 });
+    tr.record({ kind: "vod_seek_done", mode: "vod", seekMs: 680 });
+    tr.record({ kind: "proxy_vod_tail_hit", mode: "vod", bytes: 4096 });
+    const sum = tr.summary();
+    assert.equal(sum.playStarts, 1);
+    assert.equal(sum.firstFrames, 1);
+    assert.equal(sum.avgTtffMs, 420);
+    assert.equal(sum.stalls, 1);
+    assert.equal(sum.maxStallMs, 950);
+    assert.equal(sum.vodSeeks, 1);
+    assert.equal(sum.avgSeekMs, 680);
+    assert.equal(sum.vodTailHits, 1);
+    const d = tr.dump();
+    assert.ok(d.logPath && d.logPath.endsWith("playback-trace.log"));
+    assert.ok(Array.isArray(d.recentEvents) && d.recentEvents.length >= 6);
+  });
+
+  it("proxy.js caches VOD tail ranges for instant VOD-TAIL-HIT sub-range responses and tracks telemetry counters", async () => {
+    const px = require(path.join(SERVICE_DIR, "proxy.js"));
+    const totalSize = 600000;
+    const payload = Buffer.alloc(totalSize);
+    for (let i = 0; i < totalSize; i++) payload[i] = i % 251;
+    let originHits = 0;
+    const srv = http.createServer((req, res) => {
+      originHits++;
+      const rm = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ""));
+      if (rm) {
+        const start = Number(rm[1]);
+        const end = rm[2] ? Math.min(totalSize - 1, Number(rm[2])) : totalSize - 1;
+        const slice = payload.slice(start, end + 1);
+        res.writeHead(206, {
+          "Content-Type": "video/mp2t",
+          "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+          "Content-Length": slice.length,
+          "Accept-Ranges": "bytes"
+        });
+        res.end(slice);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": totalSize });
+      res.end(payload);
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    await new Promise((resolve, reject) => px.start((err) => (err ? reject(err) : resolve())));
+    try {
+      const tok = px.add(`http://127.0.0.1:${port}/movie.ts`, {}, 0, "127.0.0.1", null, false, false);
+      const url = `${px.baseUrl()}/media/${tok}/movie.ts`;
+
+      // Initial tail probe (last 250000 bytes) -> fetched from origin and cached in RAM
+      const r1 = await new Promise((resolve, reject) => {
+        http.get(url, { headers: { Range: `bytes=${totalSize - 250000}-` } }, (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, buf: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
+      assert.equal(r1.status, 206);
+      assert.equal(r1.buf.length, 250000);
+      assert.equal(originHits, 1);
+
+      // Sub-range inside cached tail -> must return VOD-TAIL-HIT without hitting origin!
+      const r2 = await new Promise((resolve, reject) => {
+        http.get(url, { headers: { Range: `bytes=${totalSize - 1024}-${totalSize - 1}` } }, (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, cache: res.headers["x-proxy-cache"], buf: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
+      assert.equal(r2.status, 206);
+      assert.equal(r2.cache, "VOD-TAIL-HIT");
+      assert.equal(r2.buf.length, 1024);
+      assert.equal(originHits, 1, "sub-range inside cached VOD tail must NOT hit origin");
+      assert.ok(Buffer.compare(r2.buf, payload.slice(totalSize - 1024, totalSize)) === 0);
+      assert.ok(px.stats().vodTailHits >= 1);
+    } finally {
+      srv.closeAllConnections && srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+      px.close();
+    }
+  });
+
+  it("ffmpeg-relay uses -seekable 0 at start=0, -seekable 1 on seek, always reconnects, and service/index exposes /trace & /traceDump", () => {
+    const relaySrc = fs.readFileSync(path.join(SERVICE_DIR, "ffmpeg-relay.js"), "utf8");
+    assert.ok(relaySrc.includes('t>0?u.push("-seekable","1","-multiple_requests","1"):u.push("-seekable","0")'), "start=0 must use -seekable 0 for instant VOD startup");
+    assert.ok(relaySrc.includes('"-reconnect","1","-reconnect_streamed","1"'), "ffmpeg-relay must always enable HTTP reconnect even viaProxy");
+    assert.ok(relaySrc.includes('"-loglevel","error"'), "ffmpeg-relay should suppress HEVC POC warning spam");
+    assert.ok(relaySrc.includes("relay_first_frame"), "ffmpeg-relay should record TTFF trace events");
+
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    assert.ok(idxSrc.includes('if("trace"===a)'), "service/index must expose /trace");
+    assert.ok(idxSrc.includes('if("traceDump"===a)'), "service/index must expose /traceDump");
+    assert.ok(idxSrc.includes('kind:"liveLog"'), "liveLog must forward events into trace.js");
+
+    const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
+    assert.ok(proxySrc.includes("prefIdxs = [wLen - 4, wLen - 3, wLen - 1, wLen - 2"), "live prefetch must prioritize liveSync segment (-4) first");
+    assert.ok(proxySrc.includes("cacheHits: stats.cacheHits") && proxySrc.includes("vodTailHits: stats.vodTailHits"), "proxy stats must export cache telemetry");
   });
 });

@@ -1321,9 +1321,26 @@
     });
 
     screenPlayer.addEventListener("mousemove", showBar);
+    function emitPlaybackTrace(kind, extra) {
+      try {
+        if (typeof fetch !== "function") return;
+        var svcBase = (window.XUPERTV_API && window.XUPERTV_API.devServiceUrl) || "http://127.0.0.1:8915";
+        var payload = Object.assign({ kind: kind, mode: isSeekableVod() ? "vod" : "live" }, extra || {});
+        var p = fetch(svcBase + "/trace?q=" + encodeURIComponent(JSON.stringify(payload)), { method: "GET" });
+        if (p && p.catch) p.catch(function () {});
+      } catch (_) {}
+    }
+    var traceLoadAt = 0;
+    var traceFirstFrameLogged = false;
+    var traceStallAt = 0;
+    var traceSeekAt = 0;
     var lastBaseSrc = "";
     video.addEventListener("loadstart", function () {
       video.__xtUserPaused = false;
+      traceLoadAt = Date.now();
+      traceFirstFrameLogged = false;
+      traceStallAt = 0;
+      emitPlaybackTrace("loadstart");
       clearSubtitlesDuringSeek();
       var pref = readAudioPref();
       try { if (video.muted !== pref.muted) video.muted = !!pref.muted; } catch (_) {}
@@ -1338,15 +1355,41 @@
         applySpeed(1);
       }
     });
-    video.addEventListener("seeking", clearSubtitlesDuringSeek);
+    video.addEventListener("seeking", function () {
+      traceSeekAt = Date.now();
+      clearSubtitlesDuringSeek();
+    });
     video.addEventListener("seeked", function () {
+      if (traceSeekAt && isSeekableVod()) {
+        emitPlaybackTrace("vod_seek_done", { seekMs: Date.now() - traceSeekAt });
+        traceSeekAt = 0;
+      }
       syncVideoOverlayAndSubs();
       updateBarState();
     });
-    video.addEventListener("waiting", clearSubtitlesDuringSeek);
+    video.addEventListener("waiting", function () {
+      if (playerIsActive() && !video.paused && !traceStallAt) {
+        traceStallAt = Date.now();
+        emitPlaybackTrace("stall_start");
+      }
+      clearSubtitlesDuringSeek();
+    });
     video.addEventListener("stalled", syncVideoOverlayAndSubs);
     video.addEventListener("loadeddata", syncVideoOverlayAndSubs);
     video.addEventListener("playing", function () {
+      var nowPl = Date.now();
+      if (!traceFirstFrameLogged && traceLoadAt) {
+        traceFirstFrameLogged = true;
+        emitPlaybackTrace("first_frame", {
+          ttffMs: nowPl - traceLoadAt,
+          w: Number(video.videoWidth || 0),
+          h: Number(video.videoHeight || 0)
+        });
+      }
+      if (traceStallAt) {
+        emitPlaybackTrace("stall_end", { stallMs: nowPl - traceStallAt });
+        traceStallAt = 0;
+      }
       syncVideoOverlayAndSubs();
       updateBarState();
     });
@@ -1369,6 +1412,10 @@
     });
     video.addEventListener("durationchange", updateBarState);
     video.addEventListener("canplay", function () {
+      if (traceStallAt && !video.paused) {
+        emitPlaybackTrace("stall_end", { stallMs: Date.now() - traceStallAt });
+        traceStallAt = 0;
+      }
       syncVideoOverlayAndSubs();
       if (playerIsActive() && !video.paused && video.readyState >= 2) {
         try { var cp = video.play(); if (cp && cp.catch) cp.catch(function () {}); } catch (_) {}

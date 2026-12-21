@@ -16,9 +16,9 @@ Reproductor de escritorio para Windows (Electron) con TV en vivo, **Deportivos**
 
 ## Descarga (Windows x64)
 En la pestaña **Releases** del repositorio:
-- **`SpiderMonkeyTV-Setup-3.1.4.exe`** — Versión instalable (asistente NSIS con accesos directos y desinstalador).
-- **`SpiderMonkeyTV-Portable-3.1.4.exe`** — Versión portable en un solo ejecutable.
-- **`SpiderMonkeyTV-Portable-3.1.4-win-x64.zip`** — Versión portable comprimida lista para descomprimir y ejecutar.
+- **`SpiderMonkeyTV-Setup-3.1.5.exe`** — Versión instalable (asistente NSIS con accesos directos y desinstalador).
+- **`SpiderMonkeyTV-Portable-3.1.5.exe`** — Versión portable en un solo ejecutable.
+- **`SpiderMonkeyTV-Portable-3.1.5-win-x64.zip`** — Versión portable comprimida lista para descomprimir y ejecutar.
 
 ## Pruebas QA
 ```powershell

@@ -6,7 +6,9 @@ var http = require("http"),
   tsIndexer = require("./ts-indexer"),
   dnsx = require("./dnsx"),
   upstream = require("./upstream"),
-  MAX_TOKENS = 6,
+  trace = null;
+try { trace = require("./trace"); } catch (_) {}
+var MAX_TOKENS = 6,
   tokens = {},
   order = [],
   subtitleTokens = {},
@@ -56,6 +58,12 @@ var http = require("http"),
     errors: 0,
     timeouts: 0,
     badStatus: 0,
+    cacheHits: 0,
+    cacheCoalesce: 0,
+    cacheMisses: 0,
+    vodTailHits: 0,
+    hedgeWins: 0,
+    seg503Retries: 0,
     lastError: "",
     lastStatus: 0,
     lastAt: 0,
@@ -187,9 +195,10 @@ function fetchOnePrefetch(tokenId, targetUrl, tokenEntry, attempt, redirectDepth
       notifySettled();
       return;
     }
-    if (!result && shouldRetry && (attempt || 0) < 2 && (!activeToken || activeToken === tokenId)) {
+    if (!result && shouldRetry && (attempt || 0) < 4 && (!activeToken || activeToken === tokenId)) {
+      var backoffs = [500, 900, 1400, 2000];
       var nextAttempt = (attempt || 0) + 1;
-      var delayMs = 500 * nextAttempt;
+      var delayMs = backoffs[Math.min(backoffs.length - 1, attempt || 0)];
       var rt = setTimeout(function () {
         if (activeToken && activeToken !== tokenId) { notifySettled(); return; }
         if (getFreshLiveCache(targetUrl) || liveSegInflight.has(targetUrl)) { notifySettled(); return; }
@@ -292,10 +301,18 @@ function drainLivePrefetchQueue() {
 function prefetchLiveSegments(tokenId, segUrls, tokenEntry) {
   if (!Array.isArray(segUrls) || !segUrls.length) return;
   if (activeToken && activeToken !== tokenId) return;
-  // Ventana completa de hasta 6 segmentos (30 s HD) priorizando los más recientes
+  // Ventana completa de hasta 6 segmentos (30 s HD): prioriza el punto de arranque liveSync (-4),
+  // luego -3, luego borde más nuevo (-1, -2) y por último los segmentos restantes.
   var win = segUrls.slice(-6);
-  for (var i = win.length - 1; i >= 0; i--) {
-    var u = win[i];
+  var wLen = win.length;
+  var order = [];
+  var prefIdxs = [wLen - 4, wLen - 3, wLen - 1, wLen - 2, wLen - 5, wLen - 6];
+  for (var p = 0; p < prefIdxs.length; p++) {
+    var idx = prefIdxs[p];
+    if (idx >= 0 && idx < wLen && order.indexOf(win[idx]) < 0) order.push(win[idx]);
+  }
+  for (var i = 0; i < order.length; i++) {
+    var u = order[i];
     if (!/^https?:\/\//i.test(u) || getFreshLiveCache(u) || liveSegInflight.has(u)) continue;
     var dup = false;
     for (var q = 0; q < livePrefetchQueue.length; q++) {
@@ -802,7 +819,9 @@ function forward(e, t, r, n) {
           t.on("close", pClose),
           t.on("finish", pDone),
           t.on("error", p));
-        var canHedge = !!(r.isLive && r.isHlsChild && !/\.m3u8(?:$|[?#])/i.test(String(r.url || "")) && "GET" === e.method && !e.headers.range);
+        var canHedgeLive = !!(r.isLive && r.isHlsChild && !/\.m3u8(?:$|[?#])/i.test(String(r.url || "")) && "GET" === e.method && !e.headers.range);
+        var canHedgeVodRange = !!(!r.isLive && !r.isHlsChild && "GET" === e.method && e.headers.range);
+        var canHedge = canHedgeLive || canHedgeVodRange;
         var winnerChosen = !1,
           primaryFailed = !1,
           hedgeLaunched = !1,
@@ -881,6 +900,8 @@ function forward(e, t, r, n) {
           ) {
             e._segRetries = (e._segRetries || 0) + 1;
             e._freshSocketRetry = !0;
+            stats.seg503Retries++;
+            try { trace && trace.record({ kind: "proxy_503_retry", mode: "live", status: stCode, attempt: e._segRetries }); } catch (_) {}
             o.resume();
             p();
             var segRetryTimer = setTimeout(function () {
@@ -993,13 +1014,30 @@ function forward(e, t, r, n) {
           var shouldCacheSeg = !!(r.isLive && r.isHlsChild && isOkStatus && "GET" === e.method && !e.headers.range);
           var teeChunks = shouldCacheSeg ? [] : null;
           var teeBytes = 0;
-          armDataIdle();
+          var vodTailMeta = null;
+          if (!r.isLive && !r.isHlsChild && 206 === stCode && o.headers["content-range"] && "GET" === e.method) {
+            var crm = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(String(o.headers["content-range"]).trim());
+            if (crm) {
+              var crStart = Number(crm[1]), crEnd = Number(crm[2]), crTotal = Number(crm[3]);
+              var crLen = crEnd - crStart + 1;
+              if (crTotal > 0 && crEnd === crTotal - 1 && crLen > 0 && crLen <= 524288 && (!r._vodTailBuf || crLen > r._vodTailBuf.length)) {
+                vodTailMeta = { total: crTotal, expectedLen: crLen, chunks: [], bytes: 0 };
+              }
+            }
+          }
+          var isSmallVodProbe = !r.isLive && !r.isHlsChild && 206 === stCode && Number(o.headers["content-length"] || 0) > 0 && Number(o.headers["content-length"] || 0) <= 1048576;
+          if (r.isLive || isSmallVodProbe) armDataIdle();
           o.on("data", function (chunk) {
-            armDataIdle();
+            if (r.isLive || isSmallVodProbe) armDataIdle();
             if (teeChunks && chunk) {
               teeBytes += chunk.length;
               if (teeBytes <= 8 * 1024 * 1024) teeChunks.push(chunk);
               else teeChunks = null;
+            }
+            if (vodTailMeta && chunk) {
+              vodTailMeta.bytes += chunk.length;
+              if (vodTailMeta.bytes <= vodTailMeta.expectedLen) vodTailMeta.chunks.push(chunk);
+              else vodTailMeta = null;
             }
           });
           o.on("end", function () {
@@ -1009,6 +1047,10 @@ function forward(e, t, r, n) {
               if (isValidSegmentPayload(fullSeg, i)) {
                 storeLiveCache(r.url, n, fullSeg, i, stCode);
               }
+            }
+            if (vodTailMeta && vodTailMeta.bytes === vodTailMeta.expectedLen) {
+              r._vodTotal = vodTailMeta.total;
+              r._vodTailBuf = Buffer.concat(vodTailMeta.chunks, vodTailMeta.bytes);
             }
           });
           (t.writeHead(o.statusCode || 200, d),
@@ -1034,6 +1076,8 @@ function forward(e, t, r, n) {
           winnerChosen = !0;
           clearHedge();
           if (isHedge) {
+            stats.hedgeWins++;
+            try { trace && trace.record({ kind: "proxy_hedge_win", mode: "live" }); } catch (_) {}
             if (c) { try { c.destroy ? c.destroy() : c.abort(); } catch (_) {} }
             u.hedgeReq = null; u.hedgeRes = null;
           } else if (u.hedgeReq) {
@@ -1071,7 +1115,7 @@ function forward(e, t, r, n) {
               try { sock.setNoDelay(!0); sock.setKeepAlive(!0, 15000); } catch (_) {}
             });
             hr.end();
-          }, LIVE_HEDGE_DELAY_MS);
+          }, canHedgeVodRange ? 1000 : LIVE_HEDGE_DELAY_MS);
           if (u.hedgeTimer.unref) u.hedgeTimer.unref();
         }
         if (((u.upstream = c), c.socket))
@@ -1319,6 +1363,7 @@ function handler(e, t) {
     if (s.isLive && "GET" === e.method && !e.headers.range) {
       var cachedSeg = getFreshLiveCache(a);
       if (cachedSeg) {
+        stats.cacheHits++;
         if (t.socket) try { t.socket.setNoDelay(!0); } catch (_) {}
         t.writeHead(cachedSeg.statusCode || 200, {
           "Content-Type": cachedSeg.contentType || "video/mp2t",
@@ -1336,6 +1381,7 @@ function handler(e, t) {
         inflightSeg.waiters.push(function (resObj) {
           if (t.finished || t.writableEnded) return;
           if (resObj && resObj.buf) {
+            stats.cacheCoalesce++;
             if (t.socket) try { t.socket.setNoDelay(!0); } catch (_) {}
             t.writeHead(resObj.statusCode || 200, {
               "Content-Type": resObj.contentType || "video/mp2t",
@@ -1348,6 +1394,7 @@ function handler(e, t) {
             t.end(resObj.buf);
             return;
           }
+          stats.cacheMisses++;
           var isChildManifestFb = /\.m3u8(?:$|[?#])/i.test(a);
           forward(e, t, {
             url: a,
@@ -1375,6 +1422,9 @@ function handler(e, t) {
         pinnedIp = cd.ips[0];
         s.childIps[childHost] = pinnedIp;
       }
+    }
+    if (s.isLive && "GET" === e.method && !e.headers.range && !/\.m3u8(?:$|[?#])/i.test(a)) {
+      stats.cacheMisses++;
     }
     var isChildManifest = /\.m3u8(?:$|[?#])/i.test(a);
     return void forward(
@@ -1419,6 +1469,32 @@ function handler(e, t) {
       void t.end("expired")
     );
   c._lastClientHitAt = Date.now();
+  if (!c.isLive && "GET" === e.method && e.headers.range && c._vodTailBuf && c._vodTotal > 0) {
+    var rm = /^bytes=(\d+)-(\d*)$/i.exec(String(e.headers.range).trim());
+    if (rm) {
+      var rStart = Number(rm[1]);
+      var rEnd = rm[2] ? Math.min(c._vodTotal - 1, Number(rm[2])) : (c._vodTotal - 1);
+      var tailStart = c._vodTotal - c._vodTailBuf.length;
+      if (rStart >= tailStart && rEnd < c._vodTotal && rEnd >= rStart) {
+        var slice = c._vodTailBuf.slice(rStart - tailStart, rEnd - tailStart + 1);
+        stats.vodTailHits++;
+        try { trace && trace.record({ kind: "proxy_vod_tail_hit", mode: "vod", bytes: slice.length }); } catch (_) {}
+        if (t.socket) try { t.socket.setNoDelay(!0); } catch (_) {}
+        t.writeHead(206, {
+          "Content-Type": /\.mp4(?:$|[?#])/i.test(c.url || "") ? "video/mp4" : "video/mp2t",
+          "Content-Range": "bytes " + rStart + "-" + rEnd + "/" + c._vodTotal,
+          "Content-Length": slice.length,
+          "Accept-Ranges": "bytes",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "private, max-age=120",
+          "X-Proxy-Cache": "VOD-TAIL-HIT",
+          Connection: /close/i.test(String(e.headers.connection || "")) ? "close" : "keep-alive"
+        });
+        t.end(slice);
+        return;
+      }
+    }
+  }
   c.isLive || -1 !== c.url.indexOf(".m3u8") || -1 === u.indexOf(".m3u8")
     ? forward(e, t, c, l)
     : sendVirtualHls(e, t, l, c);
@@ -1472,6 +1548,12 @@ module.exports = {
       errors: stats.errors,
       timeouts: stats.timeouts,
       badStatus: stats.badStatus,
+      cacheHits: stats.cacheHits,
+      cacheCoalesce: stats.cacheCoalesce,
+      cacheMisses: stats.cacheMisses,
+      vodTailHits: stats.vodTailHits,
+      hedgeWins: stats.hedgeWins,
+      seg503Retries: stats.seg503Retries,
       lastError: stats.lastError,
       lastStatus: stats.lastStatus,
       lastAt: stats.lastAt,
