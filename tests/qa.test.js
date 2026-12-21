@@ -1184,7 +1184,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.5");
+    assert.equal(pkg.pcVersion, "3.1.6");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1192,7 +1192,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.5");
+    assert.equal(res.currentVersion, "3.1.6");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -2115,5 +2115,58 @@ describe("v3.1.5 tracer, VOD tail cache & ffmpeg-relay fast startup", () => {
     const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
     assert.ok(proxySrc.includes("prefIdxs = [wLen - 4, wLen - 3, wLen - 1, wLen - 2"), "live prefetch must prioritize liveSync segment (-4) first");
     assert.ok(proxySrc.includes("cacheHits: stats.cacheHits") && proxySrc.includes("vodTailHits: stats.vodTailHits"), "proxy stats must export cache telemetry");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. v3.1.6 Full-app response latency optimization (zapping + all catalogs)
+// ---------------------------------------------------------------------------
+describe("v3.1.6 fast channel zapping & instant catalog caches", () => {
+  it("magis.js enables keep-alive agents, preferredProtoByHost, RATE_MS=90, warmCatalogs, and prefetchLiveChannel", () => {
+    const src = fs.readFileSync(path.join(SERVICE_DIR, "magis.js"), "utf8");
+    assert.ok(src.includes("magisHttpAgent=new http.Agent({keepAlive:!0"), "magis.js must use keep-alive HTTP agent");
+    assert.ok(src.includes("magisHttpsAgent=new https.Agent({keepAlive:!0"), "magis.js must use keep-alive HTTPS agent");
+    assert.ok(src.includes("RATE_MS=90,"), "magis.js queue spacing should be tuned to 90ms");
+    assert.ok(src.includes("preferredProtoByHost[r]=o?\"http\":\"https\""), "magis.js must remember working protocol per host");
+    assert.ok(src.includes("catalog-cache.json"), "magis.js must persist catalog snapshot cache on disk");
+
+    const magis = require(path.join(SERVICE_DIR, "magis.js"));
+    assert.equal(typeof magis.warmCatalogs, "function");
+    assert.equal(typeof magis.prefetchLiveChannel, "function");
+  });
+
+  it("magis.getLiveChannels and magis.detail serve warm cached hits in <20ms", async () => {
+    const magis = require(path.join(SERVICE_DIR, "magis.js"));
+    const firstChs = await new Promise((res, rej) => magis.getLiveChannels("76206", 1, 100, (e, d) => e ? rej(e) : res(d)));
+    assert.ok(Array.isArray(firstChs) && firstChs.length > 0);
+    const t0 = Date.now();
+    const warmChs = await new Promise((res, rej) => magis.getLiveChannels("76206", 1, 100, (e, d) => e ? rej(e) : res(d)));
+    const chMs = Date.now() - t0;
+    assert.equal(warmChs.length, firstChs.length);
+    assert.ok(chMs < 20, `warm getLiveChannels took ${chMs}ms (expected <20ms)`);
+
+    const movHome = await new Promise((res, rej) => magis.home("movies", 1, (e, d) => e ? rej(e) : res(d)));
+    const mov = movHome && movHome.items && movHome.items[0];
+    assert.ok(mov && mov.id);
+    await new Promise((res, rej) => magis.detail(mov.id, (e, d) => e ? rej(e) : res(d)));
+    const t1 = Date.now();
+    const warmDet = await new Promise((res, rej) => magis.detail(mov.id, (e, d) => e ? rej(e) : res(d)));
+    const detMs = Date.now() - t1;
+    assert.ok(warmDet && warmDet.item);
+    assert.ok(detMs < 20, `warm detail took ${detMs}ms (expected <20ms)`);
+  });
+
+  it("service/index exposes /prefetchLive & warmCatalogs, and app.js removes img[src] wipe, uses pageSize:150, 45ms zap & neighbor prefetch", () => {
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    assert.ok(idxSrc.includes('if("prefetchLive"===a)'), "service/index must expose /prefetchLive");
+    assert.ok(idxSrc.includes("magis.warmCatalogs()"), "service/index must warm catalogs at startup");
+
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    const ztStart = appJs.indexOf("function Zt(");
+    const ztBody = appJs.slice(ztStart, appJs.indexOf("window.switchTab=Zt", ztStart));
+    assert.equal(ztBody.includes('querySelectorAll("img[src]")'), false, "Zt() must NOT wipe poster img[src] on tab switch");
+    assert.ok(appJs.includes("pageSize:150"), "Xa() must fetch live channels in 1 batch of 150");
+    assert.ok(appJs.includes("t?r():vs=setTimeout(r,45)"), "Hs() zap debounce must be tightened to 45ms");
+    assert.ok(appJs.includes("__xtAdjPrefetchTimer"), "live playback must pre-resolve adjacent CH+1/CH-1 channels");
   });
 });
