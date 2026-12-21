@@ -2518,7 +2518,7 @@
             '<div class="desktop-quit-title" id="desktop-quit-title">¿Salir de SpiderMonkey TV?</div>' +
           '</div>' +
         '</div>' +
-        '<div class="desktop-quit-desc">Se cerrará la aplicación y se detendrán los servicios locales y DLNA en segundo plano.</div>' +
+        '<div class="desktop-quit-desc">¿Estás seguro de que quieres cerrar la aplicación?</div>' +
         '<div class="desktop-quit-actions">' +
           '<button type="button" id="desktop-quit-cancel" class="desktop-quit-btn desktop-quit-btn-secondary">Cancelar</button>' +
           '<button type="button" id="desktop-quit-confirm" class="desktop-quit-btn desktop-quit-btn-primary">⏻ Salir</button>' +

@@ -246,7 +246,7 @@ else {
         type: "question",
         title: "Salir de SpiderMonkey TV",
         message: "¿Seguro que quieres salir de SpiderMonkey TV?",
-        detail: "La aplicación se cerrará y se detendrán los servicios (DLNA y servicio local).",
+        detail: "¿Estás seguro de que quieres cerrar la aplicación?",
         buttons: ["Salir", "Cancelar"],
         defaultId: 1,
         cancelId: 1

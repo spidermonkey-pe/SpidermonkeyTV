@@ -2444,4 +2444,15 @@ describe("v3.1.8 APK-inspired streaming, caching & sports optimizations", () => 
     assert.ok(!appJs.includes('var e="3.1.97"'), "app.js must not hardcode 3.1.97");
     assert.ok(!appJs.includes("v3.1.0 PC"), "app.js must not show stale v3.1.0 PC toast");
   });
+
+  it("quit confirmation dialog uses clean general copy without technical DLNA/service details", () => {
+    const mainSrc = fs.readFileSync(path.join(APP_DIR, "main.js"), "utf8");
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    const cleanMsg = "¿Estás seguro de que quieres cerrar la aplicación?";
+
+    assert.ok(mainSrc.includes(cleanMsg), "main.js fallback quit dialog must use clean copy");
+    assert.ok(ctrlSrc.includes(cleanMsg), "desktop-controls.js quit dialog must use clean copy");
+    assert.ok(!mainSrc.includes("DLNA y servicio local"), "main.js must not mention DLNA/local service on quit");
+    assert.ok(!ctrlSrc.includes("servicios locales y DLNA"), "desktop-controls.js must not mention local services/DLNA on quit");
+  });
 });
