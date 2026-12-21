@@ -350,12 +350,21 @@
       } catch (_) {}
     }, 60);
   }
+  function isLiveUrlOrMode(u) {
+    var s = String(u || "");
+    if (/\.m3u8(?:$|[?#])|\/hls\/|\/liveTs\?/i.test(s)) return true;
+    if (window.__xuperHls) return true;
+    var sp = document.getElementById("screen-player");
+    if (sp && sp.classList.contains("is-active") && !sp.classList.contains("is-vod")) return true;
+    var liveBar = document.getElementById("player-infobar");
+    return !!(liveBar && liveBar.classList.contains("is-active"));
+  }
   function armAutoCodecFallback() {
     clearAutoCodecTimer();
     var v = document.getElementById("player-video");
     if (!v || !playerIsActive()) return;
     var cur = String(v.__xtRawSrc || v.src || "");
-    if (!cur || isFixUrl(cur) || window.__xtFixVideoActive) return;
+    if (!cur || isFixUrl(cur) || window.__xtFixVideoActive || isLiveUrlOrMode(cur)) return;
     if (!/:8795\/s\//.test(cur) && !/^https?:\/\//i.test(cur)) return;
     var baseKey = cur.split("?")[0];
     if (autoCodecTriedUrl === baseKey) return;
@@ -392,7 +401,7 @@
       if (code === 3 || code === 4) {
         var cur = String(pvAuto.__xtRawSrc || pvAuto.src || "");
         var baseKey = cur.split("?")[0];
-        if (cur && !isFixUrl(cur) && autoCodecTriedUrl !== baseKey) {
+        if (cur && !isFixUrl(cur) && !isLiveUrlOrMode(cur) && autoCodecTriedUrl !== baseKey) {
           autoCodecTriedUrl = baseKey;
           switchVideoCodec(true, true);
         }
@@ -1197,9 +1206,21 @@
       var wasPaused = video.paused;
       if (!isSeekableVod()) {
         if (wasPaused) {
-          var lp = video.play();
-          if (lp && lp.catch) lp.catch(function () {});
+          video.__xtUserPaused = false;
+          if (window.__xuper && typeof window.__xuper.setLiveUserPaused === "function") {
+            window.__xuper.setLiveUserPaused(false);
+          }
+          if (window.XuperDesktopMedia && typeof window.XuperDesktopMedia.resumeLive === "function") {
+            window.XuperDesktopMedia.resumeLive(video);
+          } else {
+            var lp = video.play();
+            if (lp && lp.catch) lp.catch(function () {});
+          }
         } else {
+          video.__xtUserPaused = true;
+          if (window.__xuper && typeof window.__xuper.setLiveUserPaused === "function") {
+            window.__xuper.setLiveUserPaused(true);
+          }
           try { video.pause(); } catch (_) {}
         }
         updateBarState();
@@ -1290,7 +1311,7 @@
       if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; return; }
       clickTimer = setTimeout(function () {
         clickTimer = null;
-        toggleVodPlayPause();
+        if (isSeekableVod()) toggleVodPlayPause();
       }, 110);
     });
     video.addEventListener("dblclick", function (ev) {
@@ -1302,6 +1323,7 @@
     screenPlayer.addEventListener("mousemove", showBar);
     var lastBaseSrc = "";
     video.addEventListener("loadstart", function () {
+      video.__xtUserPaused = false;
       clearSubtitlesDuringSeek();
       var pref = readAudioPref();
       try { if (video.muted !== pref.muted) video.muted = !!pref.muted; } catch (_) {}

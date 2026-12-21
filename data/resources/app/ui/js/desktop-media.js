@@ -99,32 +99,126 @@
         startFragPrefetch: true,
         startLevel: -1,
         liveSyncDurationCount: 3,
-        liveMaxLatencyDurationCount: 10,
-        maxLiveSyncPlaybackRate: 1.08,
-        maxBufferLength: 45,
-        maxMaxBufferLength: 90,
-        backBufferLength: 20,
-        frontBufferFlushThreshold: 90,
+        liveMaxLatencyDurationCount: 7,
+        maxLiveSyncPlaybackRate: 1.06,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 15,
+        frontBufferFlushThreshold: 60,
         maxBufferHole: 2.5,
         nudgeOffset: 0.2,
         nudgeMaxRetry: 16,
         highBufferWatchdogPeriod: 1.5,
         maxStarvationDelay: 3,
         maxFragLookUpTolerance: 0.25,
-        manifestLoadingTimeOut: 10000,
+        manifestLoadingTimeOut: 9000,
         manifestLoadingMaxRetry: 6,
         manifestLoadingRetryDelay: 350,
-        levelLoadingTimeOut: 9000,
-        levelLoadingMaxRetry: 6,
-        levelLoadingRetryDelay: 350,
-        fragLoadingTimeOut: 9000,
+        levelLoadingTimeOut: 8000,
+        levelLoadingMaxRetry: 8,
+        levelLoadingRetryDelay: 400,
+        fragLoadingTimeOut: 8000,
         fragLoadingMaxRetry: 8,
-        fragLoadingRetryDelay: 350
+        fragLoadingRetryDelay: 350,
+        fragLoadingMaxRetryTimeout: 2500
       });
       var netRetries = 0;
       var mediaRetries = 0;
+      var codecErrors = 0;
       var lastLiveKickAt = 0;
+      var lastMediaRecoverAt = 0;
+      var lastHardKickAt = 0;
+      var blackAudioTicks = 0;
+      var stuckTicks = 0;
+      var lastTime = -1;
+      var isLiveStream = !!options.isLive;
+      var liveTsFallbackDone = false;
       var failedLevels = {};
+      function autoPlayIfAllowed() {
+        if (!video.__xtUserPaused && video.paused) play(video);
+      }
+      function fallbackHlsToLiveTs(copyVideo) {
+        if (liveTsFallbackDone || !isLiveStream) return false;
+        liveTsFallbackDone = true;
+        var svcBase = (window.XUPERTV_API && window.XUPERTV_API.devServiceUrl) || "http://127.0.0.1:8915";
+        var tcUrl = svcBase + "/liveTs?src=" + encodeURIComponent(url) + (copyVideo ? "&copyVideo=1" : "");
+        load(video, tcUrl, { isHls: false, isLive: true, mime: "video/mp2t", onError: options.onError });
+        return true;
+      }
+      function jumpBufferedGap() {
+        var cur = Number(video.currentTime || 0);
+        if (video.buffered && video.buffered.length) {
+          for (var bi = 0; bi < video.buffered.length; bi++) {
+            var bs = video.buffered.start(bi);
+            if (bs > cur + 0.05 && bs - cur < 15.0) {
+              video.currentTime = bs + 0.05;
+              autoPlayIfAllowed();
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      function resumeLiveInternal() {
+        try {
+          var cur = Number(video.currentTime || 0);
+          var syncPos = Number(hls.liveSyncPosition);
+          if (Number.isFinite(syncPos) && syncPos > cur + 2.5) {
+            video.currentTime = syncPos;
+          } else if (video.buffered && video.buffered.length) {
+            var bufEnd = video.buffered.end(video.buffered.length - 1);
+            if (bufEnd > cur + 2.5) {
+              video.currentTime = Math.max(0, bufEnd - 1.2);
+            }
+          }
+          try { hls.startLoad(-1); } catch (_) { try { hls.startLoad(); } catch (__) {} }
+          play(video);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+      function softRecoverHls(force) {
+        try {
+          var now = Date.now();
+          if (jumpBufferedGap()) return true;
+          var cur = Number(video.currentTime || 0);
+          var syncPos = Number(hls.liveSyncPosition);
+          if (Number.isFinite(syncPos) && syncPos > cur + 1.8) {
+            video.currentTime = syncPos;
+            try { hls.startLoad(-1); } catch (_) {}
+            autoPlayIfAllowed();
+            return true;
+          }
+          if (video.buffered && video.buffered.length) {
+            var bufEnd = video.buffered.end(video.buffered.length - 1);
+            if (bufEnd > cur + 2.0) {
+              video.currentTime = Math.max(0, bufEnd - 1.5);
+              autoPlayIfAllowed();
+              return true;
+            }
+          }
+          if ((force || stuckTicks >= 3) && now - lastMediaRecoverAt > 10000) {
+            lastMediaRecoverAt = now;
+            try { hls.recoverMediaError(); } catch (_) {}
+            autoPlayIfAllowed();
+            return true;
+          }
+          if ((force || stuckTicks >= 5) && now - lastHardKickAt > 12000) {
+            lastHardKickAt = now;
+            try { hls.startLoad(-1); } catch (_) {}
+            autoPlayIfAllowed();
+            return true;
+          }
+          if (now - lastLiveKickAt > 2500) {
+            lastLiveKickAt = now;
+            try { hls.startLoad(); } catch (_) {}
+            autoPlayIfAllowed();
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
       function pickHealthyLevel(excludeIdx) {
         var bestIdx = -1, bestScore = -1;
         var levels = hls.levels || [];
@@ -138,7 +232,61 @@
         }
         return bestIdx;
       }
-      remember(video, { kind: "hls", instance: hls });
+      var liveHeartbeat = setInterval(function () {
+        var curEng = current(video);
+        if (!curEng || curEng.instance !== hls) {
+          clearInterval(liveHeartbeat);
+          return;
+        }
+        if (!isLiveStream) return;
+        if (video.paused) {
+          if (!video.__xtUserPaused && video.readyState >= 2) {
+            play(video);
+          } else {
+            stuckTicks = 0;
+          }
+          return;
+        }
+        var cur = Number(video.currentTime || 0);
+        if (lastTime >= 0 && cur > lastTime + 0.15) {
+          lastTime = cur;
+          stuckTicks = 0;
+          if (cur >= 2.5 && Number(video.videoWidth || 0) === 0) {
+            blackAudioTicks++;
+            if (blackAudioTicks >= 2) fallbackHlsToLiveTs(false);
+          } else {
+            blackAudioTicks = 0;
+          }
+          return;
+        }
+        lastTime = cur;
+        stuckTicks++;
+        if (stuckTicks >= 2) {
+          softRecoverHls(false);
+        }
+      }, 2500);
+      if (liveHeartbeat && liveHeartbeat.unref) liveHeartbeat.unref();
+      video.addEventListener("canplay", autoPlayIfAllowed);
+      video.addEventListener("loadeddata", autoPlayIfAllowed);
+      remember(video, {
+        kind: "hls",
+        instance: hls,
+        recoverLive: function () { return softRecoverHls(true); },
+        resumeLive: resumeLiveInternal,
+        cleanup: function () {
+          clearInterval(liveHeartbeat);
+          video.removeEventListener("canplay", autoPlayIfAllowed);
+          video.removeEventListener("loadeddata", autoPlayIfAllowed);
+        }
+      });
+      if (window.Hls.Events.LEVEL_LOADED) {
+        hls.on(window.Hls.Events.LEVEL_LOADED, function (_ev, data) {
+          if (data && data.details && data.details.live) isLiveStream = true;
+        });
+      }
+      if (window.Hls.Events.FRAG_BUFFERED) {
+        hls.on(window.Hls.Events.FRAG_BUFFERED, autoPlayIfAllowed);
+      }
       hls.on(window.Hls.Events.ERROR, function (event, data) {
         if (!data) return;
         // Auto-cap and skip broken HLS renditions returning HTTP 4xx/5xx (e.g. HTTP 500)
@@ -163,23 +311,35 @@
             }
           }
         }
+        // Codec incompatible (e.g. MP2/AC-3/HEVC en vivo) -> transcodificar vía /liveTs automáticamente
+        if (data.details === "bufferAddCodecError" && isLiveStream) {
+          var errMsg = String((data.err && data.err.message) || data.reason || "");
+          var audioOnlyIssue = /audio|mp2|ac-3|ec-3|mp4a/i.test(errMsg) && !/video|avc|hvc|hev/i.test(errMsg);
+          if (fallbackHlsToLiveTs(audioOnlyIssue)) return;
+        }
+        // Errores repetidos de parseo/append en vivo
+        if (!data.fatal && isLiveStream && (data.details === "bufferAppendError" || data.details === "fragParsingError")) {
+          codecErrors++;
+          if (codecErrors === 3) {
+            try { hls.recoverMediaError(); } catch (_) {}
+            return;
+          }
+          if (codecErrors >= 5) {
+            if (fallbackHlsToLiveTs(false)) return;
+          }
+        }
         // Auto-unstuck non-fatal bufferStalledError: jump small gaps or gently kick live loader
-        if (!data.fatal && data.details === "bufferStalledError" && !video.paused) {
+        if (!data.fatal && data.details === "bufferStalledError" && !video.paused && !video.__xtUserPaused) {
           try {
-            var cur = video.currentTime || 0;
-            if (video.buffered && video.buffered.length) {
-              for (var bi = 0; bi < video.buffered.length; bi++) {
-                var bs = video.buffered.start(bi);
-                if (bs > cur + 0.05 && bs - cur < 12.0) {
-                  video.currentTime = bs + 0.05;
-                  play(video);
-                  return;
-                }
-              }
-            }
-            if (options.isLive && Date.now() - lastLiveKickAt > 3000) {
+            if (jumpBufferedGap()) return;
+            if (isLiveStream && Date.now() - lastLiveKickAt > 2500) {
               lastLiveKickAt = Date.now();
+              var curStall = Number(video.currentTime || 0);
+              if (Number.isFinite(hls.liveSyncPosition) && hls.liveSyncPosition > curStall + 1.8) {
+                video.currentTime = hls.liveSyncPosition;
+              }
               hls.startLoad();
+              play(video);
             }
           } catch (_) {}
           return;
@@ -187,11 +347,18 @@
         if (!data.fatal) return;
         if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && netRetries < 8) {
           netRetries++;
-          try { hls.startLoad(); return; } catch (e) {}
+          try { hls.startLoad(isLiveStream ? -1 : undefined); return; } catch (e) {}
         }
         if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 5) {
           mediaRetries++;
-          try { hls.recoverMediaError(); return; } catch (e) {}
+          try {
+            if (mediaRetries === 2 && typeof hls.swapAudioCodec === "function") hls.swapAudioCodec();
+            hls.recoverMediaError();
+            return;
+          } catch (e) {}
+        }
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries >= 5 && isLiveStream) {
+          if (fallbackHlsToLiveTs(false)) return;
         }
         if (typeof options.onError === "function") {
           options.onError("Error HLS: " + (data.details || data.type || "fatal"));
@@ -245,6 +412,12 @@
         liveBufferLatencyMaxLatency: 14,
         liveBufferLatencyMinRemain: 4.0
       });
+      var tsNetRetries = Number(options._tsNetRetries || 0);
+      var tsRetryTimer = null;
+      var onTsCanPlay = function () {
+        if (!video.__xtUserPaused && video.paused) play(video);
+      };
+      video.addEventListener("canplay", onTsCanPlay);
       var onDecodeErr = null;
       if (!alreadyTranscoded) {
         onDecodeErr = function () {
@@ -259,12 +432,25 @@
         kind: "mpegts",
         instance: tsPlayer,
         cleanup: function () {
+          if (tsRetryTimer) { clearTimeout(tsRetryTimer); tsRetryTimer = null; }
+          video.removeEventListener("canplay", onTsCanPlay);
           if (onDecodeErr) video.removeEventListener("error", onDecodeErr);
         }
       });
       tsPlayer.on(window.mpegts.Events.ERROR, function (type, detail, info) {
-        if (!alreadyTranscoded && /MediaError|Decode|Codec|Format/i.test(String(type) + " " + String(detail))) {
+        var errStr = String(type) + " " + String(detail);
+        if (!alreadyTranscoded && /MediaError|Decode|Codec|Format/i.test(errStr)) {
           if (fallbackToLiveTranscode()) return;
+        }
+        if (tsIsLive && tsNetRetries < 3 && /NetworkError|HttpStatus|Exception|Timeout/i.test(errStr)) {
+          if (tsRetryTimer) clearTimeout(tsRetryTimer);
+          tsRetryTimer = setTimeout(function () {
+            tsRetryTimer = null;
+            if (current(video) && current(video).instance === tsPlayer && !video.__xtUserPaused) {
+              load(video, url, Object.assign({}, options, { isHls: false, isLive: true, _tsNetRetries: tsNetRetries + 1 }));
+            }
+          }, 800);
+          return;
         }
         if (typeof options.onError === "function") {
           options.onError("Error MPEG-TS: " + String(detail || type || "reproducción"));
@@ -281,5 +467,23 @@
     video.classList.add("is-active");
     play(video);
   }
-  window.XuperDesktopMedia = { load: load, stop: stop, current: current, pickHighestVideoLevel: pickHighestVideoLevel };
+  function recoverLive(video) {
+    var eng = video && current(video);
+    if (eng && typeof eng.recoverLive === "function") return !!eng.recoverLive();
+    return false;
+  }
+  function resumeLive(video) {
+    var eng = video && current(video);
+    if (eng && typeof eng.resumeLive === "function") return !!eng.resumeLive();
+    if (video) { play(video); return true; }
+    return false;
+  }
+  window.XuperDesktopMedia = {
+    load: load,
+    stop: stop,
+    current: current,
+    pickHighestVideoLevel: pickHighestVideoLevel,
+    recoverLive: recoverLive,
+    resumeLive: resumeLive
+  };
 })();

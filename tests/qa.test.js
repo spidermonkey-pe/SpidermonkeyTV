@@ -411,6 +411,40 @@ describe("Streaming backend integration (proxy + ffmpeg-relay + service/index)",
     const m3uDirect = await fetchText(rlDirect.json.proxyPath);
     assert.equal(m3uDirect.status, 200, "Direct Dsports proxy stream must return HTTP 200");
     assert.ok(m3uDirect.body.includes("#EXTM3U"), "Direct Dsports proxy stream must return valid #EXTM3U");
+    // Also verify /liveTs?copyVideo=1 works without re-encoding video
+    const sampleMp4 = path.join(os.tmpdir(), "xupertv-qa-copyv.mp4");
+    if (!fs.existsSync(sampleMp4)) {
+      spawnSync(FFMPEG_PATH, ["-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", sampleMp4], { stdio: "ignore", timeout: 15000 });
+    }
+    const copyVSrv = http.createServer((_req, res) => {
+      const st = fs.statSync(sampleMp4);
+      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": st.size });
+      fs.createReadStream(sampleMp4).pipe(res);
+    });
+    await new Promise((r) => copyVSrv.listen(0, "127.0.0.1", r));
+    try {
+      const copyVPort = copyVSrv.address().port;
+      const copyVBytes = await new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        const req = http.get(`http://127.0.0.1:${TEST_SERVICE_PORT}/liveTs?copyVideo=1&src=${encodeURIComponent(`http://127.0.0.1:${copyVPort}/s.mp4`)}`, (res) => {
+          assert.equal(res.statusCode, 200);
+          res.on("data", (c) => {
+            chunks.push(c);
+            total += c.length;
+            if (total >= 8192) { req.destroy(); resolve(Buffer.concat(chunks)); }
+          });
+          res.on("end", () => resolve(Buffer.concat(chunks)));
+        });
+        req.on("error", (err) => total >= 8192 ? resolve(Buffer.concat(chunks)) : reject(err));
+        setTimeout(() => { req.destroy(); resolve(Buffer.concat(chunks)); }, 7000);
+      });
+      assert.ok(copyVBytes.length >= 1880, `/liveTs?copyVideo=1 returned only ${copyVBytes.length} bytes`);
+      assert.equal(copyVBytes[0], 0x47, "/liveTs?copyVideo=1 output must start with MPEG-TS sync byte 0x47");
+    } finally {
+      copyVSrv.closeAllConnections && copyVSrv.closeAllConnections();
+      await new Promise((r) => copyVSrv.close(r));
+    }
   });
 });
 
@@ -1150,7 +1184,7 @@ describe("UI / VM behavior tests (intercept, media, desktop-controls)", () => {
 describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () => {
   it("update popup is permanently disabled across package.json, updater.js, and app.js", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
-    assert.equal(pkg.pcVersion, "3.1.2");
+    assert.equal(pkg.pcVersion, "3.1.3");
 
     const updater = require(path.join(SERVICE_DIR, "updater.js"));
     const res = await new Promise((resolve, reject) => {
@@ -1158,7 +1192,7 @@ describe("v2.6.1 / v3.1.0 / v3.1.141 improvements & update popup removal", () =>
     });
     assert.equal(res.updateAvailable, false);
     assert.equal(res.disabled, true);
-    assert.equal(res.currentVersion, "3.1.2");
+    assert.equal(res.currentVersion, "3.1.3");
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.equal(appJs.includes("try{on(!0)}catch"), false, "boot auto update check must be removed");
@@ -1527,7 +1561,7 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
 
   it("anti-freeze streaming config is active across proxy.js, desktop-media.js, and app.js", () => {
     const proxySrc = fs.readFileSync(path.join(SERVICE_DIR, "proxy.js"), "utf8");
-    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 4"));
+    assert.ok(proxySrc.includes("LIVE_PREFETCH_CONCURRENCY = 2"));
     assert.ok(proxySrc.includes("stall mid-stream"), "proxy must abort stalled mid-stream transfers");
     assert.ok(proxySrc.includes("maxSockets: 64"));
 
@@ -1538,9 +1572,9 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
     const mediaSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
     assert.ok(mediaSrc.includes("progressive: true"));
     assert.ok(mediaSrc.includes("liveSyncDurationCount: 3"));
-    assert.ok(mediaSrc.includes("liveMaxLatencyDurationCount: 10"));
-    assert.ok(mediaSrc.includes("maxLiveSyncPlaybackRate: 1.08"));
-    assert.ok(mediaSrc.includes("fragLoadingTimeOut: 9000"));
+    assert.ok(mediaSrc.includes("liveMaxLatencyDurationCount: 7"));
+    assert.ok(mediaSrc.includes("maxLiveSyncPlaybackRate: 1.06"));
+    assert.ok(mediaSrc.includes("fragLoadingTimeOut: 8000"));
 
     const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
     assert.ok(appJs.includes("else if(t>Cs+.8)ms=0,Bs(e)"), "live watchdog must reset stall counter on healthy progress");
@@ -1580,5 +1614,269 @@ describe("SpiderMonkey TV rebrand, unified Obsidian Blue popups, Home Salir clea
     assert.ok(ep && ep.id, "Magis series detail must expose episodes");
     const epRes = await new Promise((res) => magis.resolve(ep.id, ser.id, { quality: "1080", title: ser.title, episodeNumber: ep.number || 1 }, (e, d) => res(e ? null : d)));
     assert.ok(epRes && /^https?:\/\//i.test(epRes.url || ""), "Magis series episode must resolve to playable HTTP(S) URL");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. v3.1.3 Live TV & Deportivos anti-freeze / anti-black-screen regressions
+// ---------------------------------------------------------------------------
+describe("v3.1.3 live TV & Deportivos anti-freeze / anti-black-screen fixes", () => {
+  it("proxy.js retries HLS .ts segments on 503 without rotating to .m3u8 cdnRing, rejects bad cache payloads, and follows prefetch 302s", async () => {
+    const px = require(path.join(SERVICE_DIR, "proxy.js"));
+    const goodTs = Buffer.alloc(188 * 10, 0x47);
+    let seg503Hits = 0;
+    let backupManifestHits = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/live.m3u8") {
+        const body = [
+          "#EXTM3U",
+          "#EXT-X-VERSION:3",
+          "#EXT-X-TARGETDURATION:4",
+          "#EXTINF:4.000,",
+          "seg_retry.ts",
+          "#EXTINF:4.000,",
+          "seg_bad.ts",
+          "#EXTINF:4.000,",
+          "seg_redir.ts"
+        ].join("\n") + "\n";
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/backup.m3u8") {
+        backupManifestHits++;
+        const body = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n";
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/seg_retry.ts") {
+        seg503Hits++;
+        if (seg503Hits === 1) {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("Service Unavailable");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": goodTs.length });
+        res.end(goodTs);
+        return;
+      }
+      if (req.url === "/seg_bad.ts") {
+        const fakeHtml = "<!DOCTYPE html><html><body>blocked</body></html>";
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": Buffer.byteLength(fakeHtml) });
+        res.end(fakeHtml);
+        return;
+      }
+      if (req.url === "/seg_redir.ts") {
+        res.writeHead(302, { Location: "/real_redir.ts" });
+        res.end();
+        return;
+      }
+      if (req.url === "/real_redir.ts") {
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": goodTs.length });
+        res.end(goodTs);
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    await new Promise((resolve, reject) => px.start((err) => (err ? reject(err) : resolve())));
+    try {
+      const tok = px.add(
+        `http://127.0.0.1:${port}/live.m3u8`,
+        {},
+        0,
+        "127.0.0.1",
+        [`http://127.0.0.1:${port}/backup.m3u8`],
+        true,
+        false
+      );
+      const mRes = await httpGetBuffer(`${px.baseUrl()}/media/${tok}/stream.m3u8`, 5000);
+      assert.equal(mRes.status, 200);
+      const segUrls = mRes.body.toString("utf8").split(/\r?\n/).filter((l) => /^http:\/\/127\.0\.0\.1:/.test(l));
+      assert.equal(segUrls.length, 3);
+
+      // Give prefetch time to follow 302 on seg_redir.ts and reject fake HTML on seg_bad.ts
+      await new Promise((r) => setTimeout(r, 200));
+      const redirRes = await new Promise((resolve, reject) => {
+        http.get(segUrls[2], (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, cache: res.headers["x-proxy-cache"], buf: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
+      assert.equal(redirRes.status, 200);
+      assert.equal(redirRes.cache, "HIT", "prefetch must follow 302 redirects and cache valid TS");
+      assert.equal(redirRes.buf[0], 0x47);
+
+      // seg_bad.ts returned HTML disguised as video/mp2t -> must NOT be served from RAM cache as HIT
+      const badRes = await new Promise((resolve, reject) => {
+        http.get(segUrls[1], (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, cache: res.headers["x-proxy-cache"], buf: Buffer.concat(chunks) }));
+        }).on("error", reject);
+      });
+      assert.notEqual(badRes.cache, "HIT", "invalid HTML payload must never be cached in liveSegCache");
+
+      // seg_retry.ts returns 503 once then 200 TS -> must retry SAME URL, never hit backup.m3u8
+      const retryRes = await httpGetBuffer(segUrls[0], 5000);
+      assert.equal(retryRes.status, 200);
+      assert.equal(retryRes.body[0], 0x47, "retried HLS segment must be valid MPEG-TS");
+      assert.equal(backupManifestHits, 0, "HLS .ts segment must NEVER rotate to .m3u8 backupUrl");
+      assert.ok(seg503Hits >= 2, "proxy must retry the same .ts URL on HTTP 503");
+    } finally {
+      srv.closeAllConnections && srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+      px.close();
+    }
+  });
+
+  it("service/index honors force=1 on /resolveLive and enables /liveTs reconnect + copyVideo=1", () => {
+    const idxSrc = fs.readFileSync(path.join(SERVICE_DIR, "index.js"), "utf8");
+    assert.ok(idxSrc.includes('if(!n.force){_ck=_ckWrite;_cttl=12e4;}'), "/resolveLive must bypass cache when force=1");
+    assert.ok(idxSrc.includes('"-reconnect","1","-reconnect_streamed","1"'), "/liveTs must enable HTTP reconnect");
+    assert.ok(idxSrc.includes('var _copyV="1"===String(n.copyVideo||"")'), "/liveTs must support copyVideo=1");
+  });
+
+  it("desktop-video-intercept detects isLive from #screen-player.is-active without .is-vod and preserves __xtAutoPreferH264", () => {
+    const src = fs.readFileSync(path.join(UI_DIR, "js", "desktop-video-intercept.js"), "utf8");
+    const env = createFakeBrowserEnv();
+    env.screenPlayer.classList.add("is-active");
+    env.screenPlayer.classList.remove("is-vod");
+    env.win.__xtAutoPreferH264 = true;
+    env.win.__xtFixVideoActive = true;
+    let lastLoadOpts = null;
+    env.win.XuperDesktopMedia = {
+      load: (_el, _url, opts) => { lastLoadOpts = opts; },
+      stop: () => {}
+    };
+    vm.runInNewContext(src, env.win);
+    const fakeVideo = new env.FakeHTMLMediaElement();
+    fakeVideo.src = "http://127.0.0.1:9999/media/abc/stream.m3u8";
+    fakeVideo.load();
+    assert.ok(lastLoadOpts && lastLoadOpts.isLive === true, "must detect live even when #player-infobar is hidden");
+    assert.equal(env.win.__xuperDesktopPlayback.isLive, true);
+
+    env.screenPlayer.classList.remove("is-active");
+    fakeVideo.src = "";
+    assert.equal(env.win.__xtFixVideoActive, true, "must preserve __xtAutoPreferH264 when clearing src");
+  });
+
+  it("desktop-media auto-plays on FRAG_BUFFERED, exposes recoverLive/resumeLive, and falls back to /liveTs on bufferAddCodecError", () => {
+    const src = fs.readFileSync(path.join(UI_DIR, "js", "desktop-media.js"), "utf8");
+    const env = createFakeBrowserEnv();
+    const hlsHandlers = {};
+    let playCount = 0;
+    let startLoadCalls = 0;
+    env.video.paused = true;
+    env.video.play = () => { playCount++; env.video.paused = false; return Promise.resolve(); };
+    env.win.Hls = function () {
+      this.levels = [];
+      this.liveSyncPosition = 20;
+      this.on = (ev, fn) => { hlsHandlers[ev] = fn; };
+      this.attachMedia = () => {};
+      this.loadSource = () => {};
+      this.startLoad = () => { startLoadCalls++; };
+      this.recoverMediaError = () => {};
+      this.destroy = () => {};
+    };
+    env.win.Hls.isSupported = () => true;
+    env.win.Hls.Events = {
+      ERROR: "hlsError",
+      MANIFEST_PARSED: "manifestParsed",
+      LEVEL_SWITCHED: "levelSwitched",
+      LEVEL_LOADED: "levelLoaded",
+      FRAG_BUFFERED: "fragBuffered"
+    };
+    env.win.Hls.ErrorTypes = { NETWORK_ERROR: "networkError", MEDIA_ERROR: "mediaError" };
+
+    let mpegtsUrl = "";
+    env.win.mpegts = {
+      isSupported: () => true,
+      Events: { ERROR: "error" },
+      createPlayer: (cfg) => {
+        mpegtsUrl = cfg.url;
+        return { on: () => {}, attachMediaElement: () => {}, load: () => {}, play: () => Promise.resolve(), pause: () => {}, unload: () => {}, detachMediaElement: () => {}, destroy: () => {} };
+      }
+    };
+
+    vm.runInNewContext(src, env.win);
+    assert.equal(typeof env.win.XuperDesktopMedia.recoverLive, "function");
+    assert.equal(typeof env.win.XuperDesktopMedia.resumeLive, "function");
+
+    env.win.XuperDesktopMedia.load(env.video, "http://127.0.0.1:9999/media/tok/live.m3u8", { isHls: true, isLive: true });
+    // FRAG_BUFFERED auto-plays when not user-paused
+    env.video.paused = true;
+    env.video.__xtUserPaused = false;
+    hlsHandlers.fragBuffered();
+    assert.ok(playCount >= 1, "FRAG_BUFFERED must auto-play when not user-paused");
+
+    // resumeLive snaps to liveSyncPosition and calls startLoad
+    env.video.currentTime = 5;
+    env.win.XuperDesktopMedia.resumeLive(env.video);
+    assert.equal(env.video.currentTime, 20, "resumeLive must snap to liveSyncPosition when behind live edge");
+    assert.ok(startLoadCalls >= 1);
+
+    // bufferAddCodecError for MP2 audio triggers /liveTs?copyVideo=1 fallback
+    hlsHandlers.hlsError("hlsError", {
+      fatal: true,
+      type: "mediaError",
+      details: "bufferAddCodecError",
+      err: { message: "mp2 audio codec not supported" }
+    });
+    assert.ok(/\/liveTs\?src=/.test(mpegtsUrl) && /copyVideo=1/.test(mpegtsUrl), "audio-only codec error should fallback to /liveTs?copyVideo=1, got: " + mpegtsUrl);
+    env.win.XuperDesktopMedia.stop(env.video);
+  });
+
+  it("desktop-controls never hijacks live .m3u8 to /fix, ignores single-click pause in live, and app.js clears Vr on live play", () => {
+    const ctrlSrc = fs.readFileSync(path.join(UI_DIR, "js", "desktop-controls.js"), "utf8");
+    const env = createFakeBrowserEnv();
+    let livePausedState = null;
+    let resumeLiveCalls = 0;
+    env.win.__xuper = {
+      setLiveUserPaused: (v) => { livePausedState = v; },
+      exitPlayer: () => true,
+      stopPlayback: () => {}
+    };
+    env.win.XuperDesktopMedia = {
+      resumeLive: () => { resumeLiveCalls++; env.video.paused = false; },
+      stop: () => {}
+    };
+    vm.runInNewContext(ctrlSrc, env.win);
+
+    // Put player in live mode with .m3u8
+    env.screenPlayer.classList.add("is-active");
+    env.screenPlayer.classList.remove("is-vod");
+    env.video.__xtRawSrc = "http://127.0.0.1:8915/media/tok/live.m3u8";
+    env.video.src = env.video.__xtRawSrc;
+    env.video.videoWidth = 0;
+    env.video.paused = false;
+    env.video.dispatchEvent({ type: "loadstart" });
+    env.advanceTime(8000);
+    assert.equal(env.video.__xtRawSrc, "http://127.0.0.1:8915/media/tok/live.m3u8", "live .m3u8 must NEVER be rewritten to /fix");
+
+    // Single-click in live mode must NOT pause video
+    env.video.dispatchEvent({ type: "click" });
+    env.advanceTime(200);
+    assert.equal(env.video.paused, false, "single-click in live mode must not pause playback");
+
+    // Explicit Space key pauses live and marks __xtUserPaused=true; pressing Space again resumes via resumeLive
+    env.win.dispatchEvent({ type: "keydown", key: " " });
+    assert.equal(env.video.__xtUserPaused, true);
+    assert.equal(livePausedState, true);
+    env.video.paused = true;
+    env.win.dispatchEvent({ type: "keydown", key: " " });
+    assert.equal(env.video.__xtUserPaused, false);
+    assert.equal(livePausedState, false);
+    assert.equal(resumeLiveCalls, 1);
+
+    // Verify app.js live Vr("none") & softrecover watchdog patches
+    const appJs = fs.readFileSync(path.join(UI_DIR, "js", "app.js"), "utf8");
+    assert.ok(appJs.includes('Fe.onplaying=function(){Ss=!1,Vr("none");'), "onplaying must clear pause icon");
+    assert.ok(appJs.includes('Fe.onplay=function(){Ss=!1,Vr("none"),"vod"===ee.playerMode&&('), "onplay must clear pause icon in live mode");
+    assert.ok(appJs.includes('Ns("softrecover")'), "Bs() watchdog must attempt soft recovery before full reload");
+    assert.ok(appJs.includes('setLiveUserPaused:function(v){ws=!!v;}'), "window.__xuper must expose setLiveUserPaused");
   });
 });

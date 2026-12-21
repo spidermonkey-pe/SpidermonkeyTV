@@ -51,6 +51,13 @@
     }
     return stripWebOsMediaOption(s);
   }
+  function detectIsLive(url) {
+    if (/\/liveTs\?/i.test(String(url || ""))) return true;
+    var sp = document.getElementById("screen-player");
+    if (sp && sp.classList.contains("is-active") && !sp.classList.contains("is-vod")) return true;
+    var liveBar = document.getElementById("player-infobar");
+    return !!(liveBar && liveBar.classList.contains("is-active"));
+  }
   function dispatchDesktopLoad(el, rawUrl) {
     var url = stripWebOsMediaOption(rawUrl);
     el.__xtPendingUrl = "";
@@ -58,8 +65,7 @@
     var hlsFlag = isHlsUrl(url);
     var titleEl = document.getElementById("vod-infobar-title") || document.querySelector(".live-info-name");
     var title = (titleEl && titleEl.textContent && titleEl.textContent.trim()) || "SpiderMonkey TV";
-    var liveBar = document.getElementById("player-infobar");
-    var isLiveNow = !!(liveBar && liveBar.classList.contains("is-active"));
+    var isLiveNow = detectIsLive(url);
     window.__xuperDesktopPlayback = {
       url: url,
       title: title,
@@ -120,7 +126,7 @@
         this.__xtRawSrc = str;
         if (!str) {
           var sp = document.getElementById("screen-player");
-          if (!sp || !sp.classList.contains("is-active")) window.__xtFixVideoActive = false;
+          if (!sp || !sp.classList.contains("is-active")) window.__xtFixVideoActive = !!window.__xtAutoPreferH264;
           this.__xtPendingUrl = "";
           if (window.XuperDesktopMedia) window.XuperDesktopMedia.stop(this);
           return srcDesc.set.call(this, "");
@@ -132,13 +138,12 @@
         this.__xtPendingUrl = "";
         this.__xtSrcSetAt = Date.now();
         if (window.XuperDesktopMedia) window.XuperDesktopMedia.stop(this);
-        var liveBar = document.getElementById("player-infobar");
         var titleEl = document.getElementById("vod-infobar-title") || document.querySelector(".live-info-name");
         var curTitle = (titleEl && titleEl.textContent && titleEl.textContent.trim()) || "SpiderMonkey TV";
         window.__xuperDesktopPlayback = {
           url: str,
           title: curTitle,
-          isLive: !!(liveBar && liveBar.classList.contains("is-active")),
+          isLive: detectIsLive(str),
           isHls: false,
           updatedAt: Date.now()
         };
